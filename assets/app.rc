@@ -1,0 +1,29 @@
+#pragma code_page(65001)
+
+1 ICON "assets/app.ico"
+2 ICON "assets/markdown-file.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,4,4,0
+PRODUCTVERSION 1,4,4,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "MarkDown"
+      VALUE "FileDescription", "极速 Markdown 阅读器"
+      VALUE "FileVersion", "1.4.4"
+      VALUE "InternalName", "MarkDown"
+      VALUE "OriginalFilename", "MarkDown.exe"
+      VALUE "ProductName", "MarkDown"
+      VALUE "ProductVersion", "1.4.4"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END

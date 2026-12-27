@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.json
+*.zip
+*.pdb
+.env*

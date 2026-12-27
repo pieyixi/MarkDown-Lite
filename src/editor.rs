@@ -1,0 +1,305 @@
+//! Lazy, plain-text Windows Rich Edit sessions. A session belongs to one tab,
+//! so hiding it never destroys its selection, scroll position or undo queue.
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::mem::size_of;
+use std::path::Path;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    MOVE_FILE_FLAGS, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::core::PCWSTR;
+
+pub const SET_TEXT_MODE: u32 = 0x400 + 89;
+
+use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomResume, tomSuspend};
+use windows::core::{IUnknown, Interface};
+
+// Keep display-only formatting out of the document's undo/redo stack.
+pub struct FormatGuard(ITextDocument);
+impl FormatGuard {
+    pub fn begin(hwnd: HWND) -> Option<Self> {
+        let mut ole: Option<IUnknown> = None;
+        unsafe {
+            SendMessageW(
+                hwnd,
+                0x400 + 60,
+                None,
+                Some(LPARAM(std::ptr::addr_of_mut!(ole) as isize)),
+            );
+            let doc = ole?.cast::<ITextDocument>().ok()?;
+            doc.Undo(tomSuspend.0).ok()?;
+            Some(Self(doc))
+        }
+    }
+}
+impl Drop for FormatGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Undo(tomResume.0);
+        }
+    }
+}
+pub const SET_UNDO_LIMIT: u32 = 0x400 + 82;
+pub const REDO: u32 = 0x400 + 84;
+pub const STOP_GROUP_TYPING: u32 = 0x400 + 88;
+pub const SET_EVENT_MASK: u32 = 0x400 + 69;
+pub const GET_TEXT: u32 = 0x400 + 94;
+pub const FIND_TEXT: u32 = 0x400 + 124;
+pub const SET_SELECTION: u32 = 0x400 + 55;
+
+#[repr(C)]
+struct GetText {
+    bytes: u32,
+    flags: u32,
+    codepage: u32,
+    default_char: *const u8,
+    used_default: *mut i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Range {
+    pub start: i32,
+    pub end: i32,
+}
+
+#[repr(C)]
+struct FindText {
+    search: Range,
+    text: *const u16,
+    found: Range,
+}
+
+pub fn normalize(source: &str) -> String {
+    source.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub unsafe fn text(hwnd: HWND) -> String {
+    // WM_GETTEXTLENGTH may overestimate Rich Edit's internal CR-only text;
+    // over-allocation is safe. GETTEXTEX preserves the native find coordinates.
+    let length = unsafe { SendMessageW(hwnd, 0x000E, None, None) }.0.max(0) as usize;
+    let mut buffer = vec![0_u16; length + 1];
+    let options = GetText {
+        bytes: (buffer.len() * 2) as u32,
+        flags: 0,
+        codepage: 1200,
+        default_char: std::ptr::null(),
+        used_default: std::ptr::null_mut(),
+    };
+    let count = unsafe {
+        SendMessageW(
+            hwnd,
+            GET_TEXT,
+            Some(WPARAM(&options as *const _ as usize)),
+            Some(LPARAM(buffer.as_mut_ptr() as isize)),
+        )
+    }
+    .0
+    .max(0) as usize;
+    String::from_utf16_lossy(&buffer[..count.min(length)])
+}
+
+pub unsafe fn find_all(hwnd: HWND, query: &str) -> Vec<Range> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query: Vec<u16> = query.encode_utf16().chain(Some(0)).collect();
+    let mut request = FindText {
+        search: Range { start: 0, end: -1 },
+        text: query.as_ptr(),
+        found: Range::default(),
+    };
+    let mut matches = Vec::new();
+    loop {
+        let found = unsafe {
+            SendMessageW(
+                hwnd,
+                FIND_TEXT,
+                Some(WPARAM(1)),
+                Some(LPARAM(&mut request as *mut _ as isize)),
+            )
+        }
+        .0;
+        if found < 0 || request.found.end <= request.search.start {
+            break;
+        }
+        matches.push(request.found);
+        request.search.start = request.found.end;
+    }
+    matches
+}
+
+pub unsafe fn select(hwnd: HWND, range: Range) {
+    unsafe {
+        SendMessageW(
+            hwnd,
+            SET_SELECTION,
+            None,
+            Some(LPARAM(&range as *const _ as isize)),
+        );
+        SendMessageW(hwnd, 0x00B7, None, None); // EM_SCROLLCARET
+    }
+}
+
+pub fn encoded(source: &str, crlf: bool, bom: bool) -> Vec<u8> {
+    let source = if crlf {
+        source.replace('\n', "\r\n")
+    } else {
+        source.to_owned()
+    };
+    let mut bytes = Vec::with_capacity(source.len() + 3);
+    if bom {
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    bytes.extend_from_slice(source.as_bytes());
+    bytes
+}
+
+pub fn disk_matches(path: &Path, baseline: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes == baseline)
+}
+
+/// A unique sibling is written and flushed before the atomic Windows replace.
+/// `expected` also detects another writer while the temporary file is prepared.
+pub fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
+    let name = path.file_name().ok_or("无效的文件名")?.to_string_lossy();
+    let temporary = path.with_file_name(format!(
+        ".{name}.MarkDown-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|e| e.to_string())?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        if let Some(baseline) = expected {
+            if !disk_matches(path, baseline) {
+                return Err("文件在保存过程中被其他程序修改，请重新保存或另存为".into());
+            }
+        } else if path.exists() {
+            return Err("目标文件已出现，请重新确认另存为".into());
+        }
+        let target: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let temp: Vec<u16> = temporary
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            if expected.is_some() {
+                ReplaceFileW(
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR(temp.as_ptr()),
+                    PCWSTR::null(),
+                    REPLACE_FILE_FLAGS(0),
+                    None,
+                    None,
+                )
+            } else {
+                MoveFileExW(
+                    PCWSTR(temp.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    MOVE_FILE_FLAGS(0),
+                )
+            }
+        }
+        .map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+const _: () = assert!(size_of::<Range>() == 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_text_round_trip_and_undo() {
+        use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        unsafe {
+            LoadLibraryExW(w!("Msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).unwrap();
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("RICHEDIT50W"),
+                w!(""),
+                WINDOW_STYLE(ES_MULTILINE as u32),
+                0,
+                0,
+                500,
+                500,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SendMessageW(window, SET_TEXT_MODE, Some(WPARAM(2 | 8 | 32)), None);
+            let source = "# Alpha\n\nfirst alpha 😀 中文\nlast alpha\n";
+            let display: Vec<u16> = source
+                .replace('\n', "\r\n")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            SetWindowTextW(window, PCWSTR(display.as_ptr())).unwrap();
+            assert_eq!(normalize(&text(window)), source);
+            SendMessageW(window, 0x00B1, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+            SendMessageW(window, STOP_GROUP_TYPING, None, None);
+            SendMessageW(
+                window,
+                0x00C2,
+                Some(WPARAM(1)),
+                Some(LPARAM(w!(" ONE").as_ptr() as isize)),
+            );
+            assert_eq!(normalize(&text(window)), format!("{source} ONE"));
+            SendMessageW(window, 0x00C7, None, None);
+            assert_eq!(normalize(&text(window)), source);
+            DestroyWindow(window).unwrap();
+        }
+    }
+    #[test]
+    fn line_endings_and_bom_round_trip() {
+        assert_eq!(normalize("甲\r\n乙\r丙"), "甲\n乙\n丙");
+        assert_eq!(encoded("甲\n乙", true, true), "\u{feff}甲\r\n乙".as_bytes());
+        assert_eq!(encoded("甲\n乙", false, false), "甲\n乙".as_bytes());
+    }
+    #[test]
+    fn atomic_save_detects_conflicts_and_creates_new_files() {
+        let directory =
+            std::env::temp_dir().join(format!("markdown-editor-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("save.md");
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        write_atomic(&path, b"original", None).unwrap();
+        assert!(write_atomic(&path, b"bad", None).is_err());
+        assert!(write_atomic(&path, b"bad", Some(b"stale")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        write_atomic(&path, b"saved", Some(b"original")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}
