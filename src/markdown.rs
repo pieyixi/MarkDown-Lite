@@ -62,198 +62,80 @@ pub struct Block {
     pub depth: u8,
 }
 
-fn normalize_math_delimiters(source: &str) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut fenced = false;
-    for line in source.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            output.push_str(line);
-            continue;
-        }
-        if fenced {
-            output.push_str(line);
-            continue;
-        }
-        let chars: Vec<char> = line.chars().collect();
-        let mut index = 0;
-        let mut code_ticks = 0_usize;
-        while index < chars.len() {
-            if chars[index] == '`' {
-                let start = index;
-                while index < chars.len() && chars[index] == '`' {
-                    index += 1;
+#[derive(Default)]
+struct MathText {
+    text: String,
+    formulas: Vec<String>,
+    // Byte offsets in transformed and original text, on each side of a formula.
+    boundaries: Vec<(usize, usize)>,
+}
+
+impl MathText {
+    fn push_prose(&mut self, prose: &str, base: usize) {
+        let bytes = prose.as_bytes();
+        let mut i = 0;
+        let mut start = 0;
+        while i + 1 < bytes.len() {
+            let closer = match &bytes[i..i + 2] {
+                b"\\\\" | b"\\$" => {
+                    i += 2;
+                    continue;
                 }
-                let count = index - start;
-                code_ticks = if code_ticks == 0 {
-                    count
-                } else if code_ticks == count {
-                    0
-                } else {
-                    code_ticks
-                };
-                output.extend(chars[start..index].iter());
-                continue;
-            }
-            if code_ticks == 0 && chars[index] == '\\' && index + 1 < chars.len() {
-                match chars[index + 1] {
-                    '(' | ')' => {
-                        output.push('$');
-                        index += 2;
-                        continue;
-                    }
-                    '[' | ']' => {
-                        output.push_str("$$");
-                        index += 2;
-                        continue;
-                    }
-                    _ => {}
+                b"\\(" | b"\\)" => {
+                    self.text.push_str(&prose[start..i]);
+                    self.text.push('$');
+                    i += 2;
+                    start = i;
+                    continue;
                 }
-            }
-            output.push(chars[index]);
-            index += 1;
-        }
-    }
-    output
-}
-
-const MATH_BLOCK_PREFIX: &str = "MDMATHBLOCK";
-const MATH_BLOCK_SUFFIX: &str = "X";
-
-fn math_block_token(index: usize) -> String {
-    format!("{MATH_BLOCK_PREFIX}{index:08}{MATH_BLOCK_SUFFIX}")
-}
-
-fn token_index(value: &str, count: usize) -> Option<usize> {
-    let value = value.trim();
-    let digits = value
-        .strip_prefix(MATH_BLOCK_PREFIX)?
-        .strip_suffix(MATH_BLOCK_SUFFIX)?;
-    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let index = digits.parse::<usize>().ok()?;
-    (index < count).then_some(index)
-}
-
-fn find_display_opener(line: &str, start: usize) -> Option<(usize, &'static str, &'static str)> {
-    let bytes = line.as_bytes();
-    let mut index = start;
-    let mut code_ticks = 0_usize;
-    while index < bytes.len() {
-        if bytes[index] == b'`' {
-            let run_start = index;
-            while index < bytes.len() && bytes[index] == b'`' {
-                index += 1;
-            }
-            let count = index - run_start;
-            code_ticks = if code_ticks == 0 {
-                count
-            } else if code_ticks == count {
-                0
-            } else {
-                code_ticks
+                b"\\[" => "\\]",
+                b"$$" => "$$",
+                _ => {
+                    i += 1;
+                    continue;
+                }
             };
-            continue;
-        }
-        if code_ticks == 0 {
-            if bytes[index..].starts_with(b"\\[") {
-                return Some((index, "\\[", "\\]"));
-            }
-            if bytes[index..].starts_with(b"$$") && (index == 0 || bytes[index - 1] != b'\\') {
-                return Some((index, "$$", "$$"));
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-/// Extract display math before pulldown-cmark sees it.  Formula bodies can
-/// legally begin with `+`, `-`, `*`, contain underscores, or span paragraphs;
-/// feeding those bytes to Markdown first corrupts the formula into lists and
-/// emphasis.  An isolated alphanumeric placeholder survives Markdown parsing
-/// unchanged and is restored as a dedicated math block below.
-fn protect_display_math(source: &str) -> (String, Vec<String>, Vec<(usize, usize)>) {
-    let mut protected = String::with_capacity(source.len());
-    // Only display replacements change the number of lines. Keep the source
-    // offsets at either boundary, not a second copy of every input line.
-    let mut boundaries = Vec::new();
-    let mut formulas = Vec::new();
-    let mut rest = source;
-    let mut fenced = false;
-
-    while !rest.is_empty() {
-        let line_end = rest.find('\n').map_or(rest.len(), |index| index + 1);
-        let line = &rest[..line_end];
-        let line_start = source.len() - rest.len();
-        rest = &rest[line_end..];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            protected.push_str(line);
-            continue;
-        }
-        if fenced {
-            protected.push_str(line);
-            continue;
-        }
-
-        let mut cursor = 0;
-        while cursor < line.len() {
-            let Some((start, open, close)) = find_display_opener(line, cursor) else {
-                protected.push_str(&line[cursor..]);
+            let Some(relative) = prose[i + 2..].find(closer) else {
+                // A code section is a hard boundary for unmatched math.
                 break;
             };
-            protected.push_str(&line[cursor..start]);
-            let after_open = start + open.len();
-            let mut formula = String::new();
+            let end = i + 2 + relative;
+            self.text.push_str(&prose[start..i]);
+            self.boundaries.push((self.text.len(), base + i));
+            self.text.push_str("\n\nMDMATHBLOCK\n\n");
+            self.formulas.push(prose[i + 2..end].trim().to_owned());
+            i = end + closer.len();
+            start = i;
+            self.boundaries.push((self.text.len(), base + i));
+        }
+        self.text.push_str(&prose[start..]);
+    }
+}
 
-            if let Some(relative_close) = line[after_open..].find(close) {
-                let end = after_open + relative_close;
-                formula.push_str(&line[after_open..end]);
-                let index = formulas.len();
-                formulas.push(formula.trim().to_owned());
-                boundaries.push((protected.len(), line_start + start));
-                protected.push_str("\n\n");
-                protected.push_str(&math_block_token(index));
-                protected.push_str("\n\n");
-                boundaries.push((protected.len(), line_start + end + close.len()));
-                cursor = end + close.len();
-                continue;
-            }
-
-            formula.push_str(&line[after_open..]);
-            loop {
-                if rest.is_empty() {
-                    // 未闭合公式不能吃掉文件余下的正文。
-                    protected.push_str(open);
-                    protected.push_str(&formula);
-                    break;
-                }
-                let next_end = rest.find('\n').map_or(rest.len(), |index| index + 1);
-                let next = &rest[..next_end];
-                rest = &rest[next_end..];
-                if let Some(end) = next.find(close) {
-                    formula.push_str(&next[..end]);
-                    let suffix = &next[end + close.len()..];
-                    let index = formulas.len();
-                    formulas.push(formula.trim().to_owned());
-                    boundaries.push((protected.len(), line_start + start));
-                    protected.push_str("\n\n");
-                    protected.push_str(&math_block_token(index));
-                    protected.push_str("\n\n");
-                    boundaries.push((protected.len(), source.len() - rest.len() - suffix.len()));
-                    protected.push_str(suffix);
-                    break;
-                }
-                formula.push_str(next);
-            }
-            cursor = line.len();
+fn prepare_math(source: &str, options: Options) -> Option<MathText> {
+    // Most documents need no second parse, transformed copy or offset map.
+    if !source.contains("$$") && !source.contains("\\[") && !source.contains("\\(") {
+        return None;
+    }
+    let mut result = MathText {
+        text: String::with_capacity(source.len()),
+        ..Default::default()
+    };
+    let mut cursor = 0;
+    // Ask the same parser about actual code ranges, including nested fences,
+    // quoted examples, arbitrary backtick runs and indented code.
+    for (event, range) in Parser::new_ext(source, options - Options::ENABLE_MATH).into_offset_iter()
+    {
+        if matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_))
+            && range.start >= cursor
+        {
+            result.push_prose(&source[cursor..range.start], cursor);
+            result.text.push_str(&source[range.clone()]);
+            cursor = range.end;
         }
     }
-    (protected, formulas, boundaries)
+    result.push_prose(&source[cursor..], cursor);
+    Some(result)
 }
 
 impl Block {
@@ -413,19 +295,22 @@ pub fn parse(source: &str) -> Vec<Block> {
     let mut table_alignments = Vec::new();
     let mut pending_image: Option<(String, String)> = None;
 
-    let (protected, display_math, boundaries) = protect_display_math(source);
-    let normalized = normalize_math_delimiters(&protected);
+    let prepared = prepare_math(source, options);
+    let normalized = prepared.as_ref().map_or(source, |p| p.text.as_str());
+    let boundaries = prepared
+        .as_ref()
+        .map_or(&[][..], |p| p.boundaries.as_slice());
     let mut shifts = Vec::new();
     let (mut a, mut b, mut original, mut mapped) = (0, 0, 0, 0);
-    for (next_a, next_b) in boundaries {
-        mapped += protected[a..next_a].bytes().filter(|c| *c == 10).count();
+    for &(next_a, next_b) in boundaries {
+        mapped += normalized[a..next_a].bytes().filter(|c| *c == 10).count();
         original += source[b..next_b].bytes().filter(|c| *c == 10).count();
         shifts.push((mapped, original));
         a = next_a;
         b = next_b;
     }
     let (mut cursor, mut line) = (0, 0);
-    for (event, range) in Parser::new_ext(&normalized, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(normalized, options).into_offset_iter() {
         // End tags may point back to the start of a container.
         if range.start > cursor {
             line += normalized.as_bytes()[cursor..range.start]
@@ -607,9 +492,16 @@ pub fn parse(source: &str) -> Vec<Block> {
             Event::Text(value) => {
                 if let Some((_, alt)) = pending_image.as_mut() {
                     alt.push_str(&value);
-                } else if let Some(index) = token_index(&value, display_math.len()) {
+                } else if value.as_ref() == "MDMATHBLOCK"
+                    && let Some(prepared) = &prepared
+                    && let Some(index) = boundaries
+                        .partition_point(|&(pos, _)| pos <= range.start)
+                        .checked_sub(1)
+                    && index % 2 == 0
+                    && range.start == boundaries[index].0 + 2
+                {
                     pending.finish(&mut blocks);
-                    let source = display_math[index].clone();
+                    let source = prepared.formulas[index / 2].clone();
                     let mut block = Block::new(BlockKind::Math, math::inline_text(&source));
                     block.math_source = Some(source);
                     block.source_line = source_line;
@@ -664,6 +556,46 @@ pub fn parse(source: &str) -> Vec<Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_placeholder_and_code_do_not_become_formulas() {
+        let b = parse("MDMATHBLOCK00000000X\n\n$$a$$\n\n~~~txt\nMDMATHBLOCK00000000X\n~~~");
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].kind, BlockKind::Paragraph);
+        assert_eq!(b[1].math_source.as_deref(), Some("a"));
+        assert_eq!(b[2].kind, BlockKind::Code(Some("txt".into())));
+    }
+
+    #[test]
+    fn adjacent_math_preserves_source_positions_and_literal_text() {
+        let blocks = parse("MDMATHBLOCK\n\n$$a$$$$b$$\n\nMDMATHBLOCK\n\n# 后文");
+        assert_eq!(blocks[0].text, "MDMATHBLOCK");
+        assert_eq!(blocks[1].math_source.as_deref(), Some("a"));
+        assert_eq!(blocks[2].math_source.as_deref(), Some("b"));
+        assert_eq!(blocks[3].kind, BlockKind::Paragraph);
+        assert_eq!(blocks[4].source_line, 6);
+        assert!(prepare_math("普通内容\n\n# Example\n\n$inline$", Options::empty()).is_none());
+    }
+
+    #[test]
+    fn nested_fences_and_indent_protect_raw_math_examples() {
+        let b =
+            parse("~~~~md\n~~~\n$$example$$\n~~~\n~~~~\n\n    \\[raw\\]\n\n$$visible$$\n\n# 结尾");
+        assert_eq!(b[0].text, "~~~\n$$example$$\n~~~");
+        assert_eq!(b[1].text, "\\[raw\\]");
+        assert_eq!(b[2].math_source.as_deref(), Some("visible"));
+        assert_eq!(b[3].source_line, 10);
+    }
+
+    #[test]
+    fn unmatched_display_opener_cannot_consume_a_fenced_example() {
+        let b = parse("未完成 $$\n\n~~~tex\n$$\n~~~\n\n## 继续");
+        assert!(
+            b.iter()
+                .any(|b| matches!(b.kind, BlockKind::Code(_)) && b.text == "$$")
+        );
+        assert_eq!(b.last().unwrap().source_line, 6);
+    }
 
     #[test]
     fn source_lines_survive_display_math_images_and_nested_lists() {
