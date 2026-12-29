@@ -5,7 +5,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::mem::{size_of, size_of_val, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -498,7 +498,7 @@ impl Document {
         }
     }
     fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = std::path::absolute(path)?;
         let metadata = fs::metadata(&path)?;
         let loading = metadata.len() > PROGRESSIVE_FILE_THRESHOLD;
         let bytes = if loading {
@@ -1190,10 +1190,7 @@ impl AppState {
         let perf_dwrite = started.elapsed().as_millis();
         let formats = Formats::new(&dwrite, 1.0, settings.code_wrap, &settings.typography)?;
         let perf_formats = started.elapsed().as_millis();
-        let mut documents: Vec<Document> = paths
-            .into_iter()
-            .filter_map(|path| Document::open(path).ok())
-            .collect();
+        let (mut documents, active) = settings.open_tabs(paths, |path| Document::open(path).ok());
         if settings.remember_positions {
             for document in &mut documents {
                 document.restore_position(&settings);
@@ -1207,7 +1204,6 @@ impl AppState {
             .filter(|document| document.loading)
             .map(|document| document.path.clone())
             .collect();
-        let active = settings.active_tab.min(documents.len().saturating_sub(1));
         let mut state = Self {
             desk: Default::default(),
             hwnd: HWND::default(),
@@ -3449,23 +3445,13 @@ impl AppState {
 
     fn persist_settings(&mut self) {
         self.settings.dark = self.dark;
-        self.settings.active_tab = self.active;
         if self.settings.remember_positions {
             for document in &self.documents {
                 document.remember(&mut self.settings);
             }
         }
-        if self.settings.restore_session {
-            self.settings.tabs = self
-                .documents
-                .iter()
-                .filter(|document| !document.path.as_os_str().is_empty())
-                .map(|document| document.path.to_string_lossy().into_owned())
-                .collect();
-        } else {
-            self.settings.tabs.clear();
-            self.settings.active_tab = 0;
-        }
+        self.settings
+            .remember_tabs(self.documents.iter().map(|d| d.path.as_path()), self.active);
         let _ = self.settings.save(&self.settings_path);
     }
 
@@ -5736,8 +5722,7 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
     let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
+    left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
 }
 
 unsafe fn release_document_editor(document: &mut Document) {
@@ -5865,7 +5850,9 @@ unsafe extern "system" fn window_proc(
                 {
                     state.dismiss_menu();
                     state.desk.focus = false;
-                    state.open_document(PathBuf::from(String::from_utf16_lossy(&units[..length])));
+                    state.open_document(PathBuf::from(std::ffi::OsString::from_wide(
+                        &units[..length],
+                    )));
                     unsafe { invalidate(hwnd) };
                     return LRESULT(1);
                 }
@@ -7261,7 +7248,7 @@ unsafe fn forward_to_existing_window(paths: &[PathBuf], class_name: PCWSTR) -> b
                 .map(|directory| directory.join(path))
                 .unwrap_or_else(|_| path.clone())
         };
-        let mut encoded = wide(&path.to_string_lossy());
+        let mut encoded: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let copy = COPYDATASTRUCT {
             dwData: COPYDATA_OPEN_DOCUMENT,
             cbData: (encoded.len() * size_of::<u16>()) as u32,
@@ -7367,16 +7354,6 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         };
         let window_geometry = fit_window_to_work_area(saved_geometry, work_area);
         let start_maximized = settings.window_maximized;
-        let paths = if paths.is_empty() && settings.restore_session {
-            settings
-                .tabs
-                .iter()
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-                .collect()
-        } else {
-            paths
-        };
         let state = Box::new(AppState::new(paths, started, settings, settings_path)?);
         let state_pointer = Box::into_raw(state);
         let hwnd = CreateWindowExW(

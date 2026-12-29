@@ -105,6 +105,64 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn remember_tabs<'a>(&mut self, paths: impl Iterator<Item = &'a Path>, active: usize) {
+        self.tabs.clear();
+        self.active_tab = 0;
+        if !self.restore_session {
+            return;
+        }
+        for (i, path) in paths.enumerate() {
+            let Some(name) = path.to_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if i <= active {
+                self.active_tab = self.tabs.len();
+            }
+            self.tabs.push(name.to_owned());
+        }
+    }
+
+    /// Keep the active file when earlier tabs disappear. If the active file
+    /// itself is gone, prefer its previous neighbor, then the first survivor.
+    pub fn open_tabs<T>(
+        &self,
+        arguments: Vec<PathBuf>,
+        mut open: impl FnMut(PathBuf) -> Option<T>,
+    ) -> (Vec<T>, usize) {
+        let restoring = arguments.is_empty() && self.restore_session;
+        let paths = if restoring {
+            self.tabs.iter().map(PathBuf::from).collect()
+        } else {
+            arguments
+        };
+        let wanted = if restoring { self.active_tab } else { 0 };
+        let mut known = HashMap::new();
+        let mut tabs = Vec::new();
+        let mut active = 0;
+        for (i, path) in paths.into_iter().enumerate() {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let Ok(path) = std::path::absolute(path) else {
+                continue;
+            };
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let index = if let Some(&index) = known.get(&key) {
+                index
+            } else {
+                let Some(tab) = open(path) else { continue };
+                let index = tabs.len();
+                known.insert(key, index);
+                tabs.push(tab);
+                index
+            };
+            if i <= wanted {
+                active = index;
+            }
+        }
+        (tabs, active)
+    }
+
     pub fn path_beside_executable() -> PathBuf {
         std::env::current_exe()
             .ok()
@@ -154,5 +212,45 @@ mod tests {
         assert!(settings.dark);
         assert!(settings.remember_positions);
         assert!(!settings.code_wrap);
+    }
+
+    #[test]
+    fn restore_preserves_selection_across_unsaved_and_missing_tabs() {
+        let mut s = Settings {
+            restore_session: true,
+            ..Default::default()
+        };
+        let paths = ["gone.md", "", "active.md", "other.md"];
+        s.remember_tabs(paths.iter().map(Path::new), 2);
+        assert_eq!(s.active_tab, 1);
+        assert_eq!(s.tabs, ["gone.md", "active.md", "other.md"]);
+        let (tabs, active) = s.open_tabs(vec![], |p| (!p.ends_with("gone.md")).then_some(p));
+        assert_eq!(active, 0);
+        assert!(tabs[active].ends_with("active.md"));
+        s.remember_tabs(paths.iter().map(Path::new), 1);
+        assert_eq!(s.active_tab, 0);
+        s.restore_session = false;
+        s.remember_tabs(paths.iter().map(Path::new), 2);
+        assert!(s.tabs.is_empty());
+        assert_eq!(s.active_tab, 0);
+    }
+
+    #[test]
+    fn duplicate_launch_paths_are_opened_once_and_arguments_ignore_saved_index() {
+        let s = Settings {
+            restore_session: true,
+            active_tab: 2,
+            tabs: vec!["a.md".into(), "b.md".into(), "a.md".into()],
+            ..Default::default()
+        };
+        let (restored, selected) = s.open_tabs(vec![], Some);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(selected, 0);
+        let (explicit, selected) = s.open_tabs(vec!["first.md".into(), "second.md".into()], Some);
+        assert!(explicit.iter().all(|path| path.is_absolute()));
+        assert!(explicit[selected].ends_with("first.md"));
+        let (missing, selected) = s.open_tabs(Vec::new(), |_| None::<PathBuf>);
+        assert!(missing.is_empty());
+        assert_eq!(selected, 0);
     }
 }
