@@ -588,14 +588,12 @@ fn build_plain_document(blocks: &[Block]) -> (String, Vec<u32>) {
 }
 
 fn utf16_slice(value: &str, start: u32, end: u32) -> String {
-    let encoded: Vec<u16> = value.encode_utf16().collect();
-    let start = (start as usize).min(encoded.len());
-    let end = (end as usize).min(encoded.len());
-    if start >= end {
-        String::new()
-    } else {
-        String::from_utf16_lossy(&encoded[start..end])
-    }
+    let units: Vec<_> = value
+        .encode_utf16()
+        .skip(start as usize)
+        .take(end.saturating_sub(start) as usize)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn toc_from_blocks(blocks: &[Block]) -> Outline {
@@ -1774,7 +1772,27 @@ impl AppState {
         };
     }
 
+    fn search_seed(&self) -> Option<(String, u32)> {
+        if self.search.open {
+            return None;
+        }
+        let doc = self.documents.get(self.active)?;
+        let (source, start, end) = if self.editing {
+            let r = unsafe { editor::selection(self.edit_control) };
+            (doc.draft.as_deref()?, r.start as u32, r.end as u32)
+        } else {
+            let (start, end) = self.selection_range()?;
+            (doc.plain_text.as_str(), start, end)
+        };
+        Some((search::selected(source, start, end)?, start))
+    }
+
     unsafe fn open_search(&mut self) {
+        let seed = self.search_seed();
+        unsafe { self.open_search_from(seed) }
+    }
+
+    unsafe fn open_search_from(&mut self, seed: Option<(String, u32)>) {
         if self.documents.is_empty() {
             return;
         }
@@ -1787,8 +1805,29 @@ impl AppState {
             return;
         }
         self.close_settings_immediately();
+        let previous = self.search.open.then_some(self.search.current);
+        let position = seed.map(|(query, start)| {
+            self.search.query = query;
+            start
+        });
         self.search.open = true;
         self.update_search();
+        if let Some(start) = position {
+            let doc = &self.documents[self.active];
+            self.search.current = if self.editing {
+                self.search
+                    .editor_matches
+                    .binary_search_by_key(&(start as i32), |r| r.start)
+                    .ok()
+            } else {
+                search::selected_hit(&self.search.matches, &doc.blocks, &doc.plain_offsets, start)
+            }
+            .unwrap_or(0);
+        } else if let Some(i) = previous
+            && i < self.search.len()
+        {
+            self.search.current = i;
+        }
         let mut rect = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut rect) };
         unsafe { self.position_search_control(rect.right) };

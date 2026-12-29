@@ -22,12 +22,17 @@ impl AppState {
             return Ok(());
         }
         if !self.editing {
+            // Preview offsets have no direct meaning in Markdown source.
+            let seed = self.search_seed();
             unsafe {
                 self.toggle_edit_mode()?;
+                if let Some((query, _)) = seed {
+                    self.search.query = query;
+                }
+                self.open_search_from(None);
             }
-        }
-        unsafe {
-            self.open_search();
+        } else {
+            unsafe { self.open_search() };
         }
         if !self.search.open {
             return Ok(());
@@ -109,34 +114,25 @@ impl AppState {
         } else {
             &self.search.editor_matches[i..=i]
         };
-        let start = ranges[0].start;
-        let end = ranges.last().unwrap().end;
-        // Build a single replacement spanning the matches. One native undo restores
-        // the original text, including every CR and supplementary character.
-        let mut out = Vec::new();
-        if all {
-            let src = match unsafe { editor::units(hwnd) } {
-                Ok(units) => units,
-                Err(error) => {
-                    unsafe { self.show_toast(error) };
-                    return;
-                }
-            };
-            let mut prev = start as usize;
-            let size = (end - start) as usize + count.saturating_mul(len);
-            if size > 64 * 1024 * 1024 || end as usize > src.len() {
-                unsafe { self.show_toast("替换内容过长，请缩小范围") };
+        let plan = unsafe { editor::units(hwnd) }.and_then(|source| {
+            crate::edits::replacement(
+                &source,
+                &self.search.source,
+                ranges.iter().map(|r| r.start as usize..r.end as usize),
+                &buf[..len],
+            )
+        });
+        let edit = match plan {
+            Ok(edit) => edit,
+            Err(error) => {
+                unsafe { self.show_toast(error) };
                 return;
             }
-            for r in ranges {
-                out.extend_from_slice(&src[prev..r.start as usize]);
-                out.extend_from_slice(&buf[..len]);
-                prev = r.end as usize;
-            }
-        } else {
-            out.extend_from_slice(&buf[..len]);
-        }
-        self.desk.pending_match = Some(start as usize + out.len());
+        };
+        let start = edit.replace.start as i32;
+        let end = edit.replace.end as i32;
+        let mut out = edit.text;
+        self.desk.pending_match = Some(edit.select.start);
         out.push(0);
         unsafe {
             SendMessageW(hwnd, editor::STOP_GROUP_TYPING, None, None);

@@ -98,6 +98,62 @@ pub fn format(text: &[u16], range: Range<usize>, style: Format) -> Option<Edit> 
     })
 }
 
+/// Verify the native text still matches the normalized snapshot used to find
+/// the ranges. No mutation is allowed until the complete plan is valid.
+pub fn replacement(
+    source: &[u16],
+    snapshot: &[u16],
+    ranges: impl Iterator<Item = Range<usize>> + Clone,
+    insert: &[u16],
+) -> Result<Edit, &'static str> {
+    const STALE: &str = "正文已更改，请重新查找后再替换";
+    const LARGE: &str = "替换内容过长，请缩小范围";
+    if source.len() != snapshot.len()
+        || !source
+            .iter()
+            .zip(snapshot)
+            .all(|(&a, &b)| a == b || (a == 13 && b == 10))
+    {
+        return Err(STALE);
+    }
+    let start = ranges.clone().next().ok_or(STALE)?.start;
+    let mut end = start;
+    let mut size = 0usize;
+    for r in ranges.clone() {
+        if r.start < end
+            || r.start >= r.end
+            || !boundary(source, r.start)
+            || !boundary(source, r.end)
+        {
+            return Err(STALE);
+        }
+        size = size
+            .checked_add(r.start - end)
+            .and_then(|n| n.checked_add(insert.len()))
+            .ok_or(LARGE)?;
+        if size > 64 * 1024 * 1024 {
+            return Err(LARGE);
+        }
+        end = r.end;
+    }
+    if source.len() - (end - start) + size > i32::MAX as usize {
+        return Err(LARGE);
+    }
+    let mut out = Vec::with_capacity(size + 1);
+    let mut cursor = start;
+    for r in ranges {
+        out.extend_from_slice(&source[cursor..r.start]);
+        out.extend_from_slice(insert);
+        cursor = r.end;
+    }
+    let caret = start + out.len();
+    Ok(Edit {
+        replace: start..end,
+        text: out,
+        select: caret..caret,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +191,23 @@ mod tests {
     fn link_caret_starts_at_missing_label_or_destination() {
         assert_eq!(apply("", 0..0, Link), ("[]()".into(), 1..1));
         assert_eq!(apply("😀你好", 2..4, Link), ("😀[你好]()".into(), 7..7));
+    }
+
+    #[test]
+    fn replace_all_preserves_native_breaks_and_supports_deletion() {
+        let text: Vec<_> = "甲\r😀甲".encode_utf16().collect();
+        let snap: Vec<_> = "甲\n😀甲".encode_utf16().collect();
+        let edit = replacement(&text, &snap, [0..1, 4..5].into_iter(), &[]).unwrap();
+        assert_eq!(edit.replace, 0..5);
+        assert_eq!(edit.select, 3..3);
+        assert_eq!(String::from_utf16(&edit.text).unwrap(), "\r😀");
+    }
+    #[test]
+    fn rejects_stale_overlapping_and_split_surrogate_ranges() {
+        let text: Vec<_> = "😀xy".encode_utf16().collect();
+        for ranges in [vec![0..1], vec![0..3, 2..4], vec![3..5], vec![], vec![2..2]] {
+            assert!(replacement(&text, &text, ranges.into_iter(), &[]).is_err());
+        }
+        assert!(replacement(&[65], &[66], std::iter::once(0..1), &[]).is_err());
     }
 }

@@ -52,6 +52,41 @@ pub fn in_span(hits: &[Hit], block: usize, offset: u32, length: u32) -> &[Hit] {
     &rest[..end]
 }
 
+/// Keep the search field single-line and bounded even after Ctrl+A.
+pub fn selected(value: &str, start: u32, end: u32) -> Option<String> {
+    let len = end.checked_sub(start)?;
+    if !(1..=256).contains(&len) {
+        return None;
+    }
+    let units: Vec<_> = value
+        .encode_utf16()
+        .skip(start as usize)
+        .take(len as usize)
+        .collect();
+    if units.len() != len as usize {
+        return None;
+    }
+    let text = String::from_utf16(&units).ok()?;
+    (!text.trim().is_empty() && !text.chars().any(char::is_control)).then_some(text)
+}
+
+pub fn selected_hit(
+    hits: &[Hit],
+    blocks: &[Block],
+    offsets: &[u32],
+    position: u32,
+) -> Option<usize> {
+    let index = offsets.partition_point(|&p| p <= position).checked_sub(1)?;
+    let block = blocks.get(index)?;
+    let prefix = block
+        .list_marker
+        .as_ref()
+        .map_or(0, |m| m.encode_utf16().count() as u32 + 2);
+    let local = (position - offsets[index]).checked_sub(prefix)?;
+    hits.binary_search_by_key(&(index, local), |h| (h.block, h.start))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +142,31 @@ mod tests {
             vec![(0, 1), (3, 1)]
         );
         assert!(case_insensitive_utf16_ranges("正文", "").is_empty());
+    }
+
+    #[test]
+    fn selected_seed_skips_multiline_whitespace_and_partial_surrogates() {
+        assert_eq!(selected("😀中文", 2, 4).as_deref(), Some("中文"));
+        assert_eq!(selected("😀中文", 1, 4), None);
+        assert_eq!(selected("x\ny", 0, 3), None);
+        assert_eq!(selected("  ", 0, 2), None);
+        assert_eq!(selected(&"A".repeat(257), 0, 257), None);
+    }
+    #[test]
+    fn selected_occurrence_accounts_for_list_marker() {
+        let blocks = parse("甲\n\n- 甲😀甲");
+        let hits = find(&blocks, "甲");
+        let marker = blocks[1]
+            .list_marker
+            .as_ref()
+            .unwrap()
+            .encode_utf16()
+            .count() as u32
+            + 2;
+        assert_eq!(
+            selected_hit(&hits, &blocks, &[0, 3], 3 + marker + 3),
+            Some(2)
+        );
+        assert_eq!(selected_hit(&hits, &blocks, &[0, 3], 3), None);
     }
 }

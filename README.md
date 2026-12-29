@@ -20,3 +20,6 @@ back within a document. Web links offer to copy the address for offline use.
 In the editor, Ctrl+B and Ctrl+I toggle Markdown bold and italic markers around
 the selection. Ctrl+K inserts a link and places the caret in the missing field.
 Ctrl+Z undoes one shortcut operation.
+
+Ctrl+F starts with a short, single-line selection in reading or editing mode.
+Ctrl+H opens replacement in the Markdown source. Replace All is one undo step.

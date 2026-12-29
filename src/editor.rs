@@ -110,10 +110,7 @@ pub unsafe fn text(hwnd: HWND) -> Result<String, &'static str> {
     String::from_utf16(&buffer).map_err(|_| "编辑器中有不完整的字符，请完成输入后重试")
 }
 
-pub unsafe fn format_selection(
-    hwnd: HWND,
-    style: crate::edits::Format,
-) -> Result<bool, &'static str> {
+pub unsafe fn selection(hwnd: HWND) -> Range {
     let mut selected = Range::default();
     unsafe {
         SendMessageW(
@@ -123,6 +120,14 @@ pub unsafe fn format_selection(
             Some(LPARAM(&mut selected as *mut _ as isize)),
         )
     };
+    selected
+}
+
+pub unsafe fn format_selection(
+    hwnd: HWND,
+    style: crate::edits::Format,
+) -> Result<bool, &'static str> {
+    let selected = unsafe { selection(hwnd) };
     let content = unsafe { units(hwnd)? };
     let start = selected.start as usize;
     let end = (selected.end as usize).min(content.len());
