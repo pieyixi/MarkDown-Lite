@@ -188,6 +188,27 @@ mod interaction_tests {
     }
 
     #[test]
+    fn saving_a_draft_does_not_mark_its_preview_current() {
+        let mut doc = Document::untitled(1);
+        assert!(doc.update_draft("# 一".into()));
+        doc.saved_source = doc.draft.clone();
+        doc.ever_saved = true;
+        doc.save_status = SaveStatus::Saved;
+        assert!(!doc.update_draft("# 一".into()));
+        assert!(doc.preview_stale);
+        doc.refresh_preview(1.);
+        assert_eq!(doc.blocks[0].text, "一");
+        assert_eq!(doc.toc.all.len(), 1);
+        doc.code_scroll.insert(0, 10.);
+        doc.refresh_preview(1.);
+        assert_eq!(doc.code_scroll.get(&0), Some(&10.));
+        assert!(doc.update_draft("".into()));
+        doc.refresh_preview(1.);
+        assert!(doc.blocks.is_empty() && doc.toc.is_empty() && doc.plain_text.is_empty());
+        assert!(doc.code_scroll.is_empty());
+    }
+
+    #[test]
     fn long_toc_wheel_scrolls_and_clamps() {
         assert_eq!(toc_scroll_after_wheel(0, 40, -120.0), 3);
         assert_eq!(toc_scroll_after_wheel(39, 40, -120.0), 40);
@@ -397,6 +418,7 @@ struct Document {
     pending_end: bool,
     code_scroll: HashMap<usize, f32>,
     content_height: f32,
+    preview_stale: bool,
     draft: Option<String>,
     saved_source: Option<String>,
     disk_baseline: Option<Vec<u8>>,
@@ -418,6 +440,35 @@ impl Document {
             SaveStatus::Clean
         };
     }
+    fn update_draft(&mut self, source: String) -> bool {
+        if self.draft.as_deref() == Some(&source) {
+            return false;
+        }
+        self.update_edit_status(&source);
+        self.draft = Some(source);
+        self.preview_stale = true;
+        true
+    }
+
+    fn install_preview(&mut self, blocks: Vec<Block>, zoom: f32) {
+        self.loading = false;
+        self.preview_stale = false;
+        self.code_scroll.clear();
+        self.positions = Default::default();
+        self.toc = toc_from_blocks(&blocks);
+        (self.plain_text, self.plain_offsets) = build_plain_document(&blocks);
+        self.content_height = estimate_document_height(&blocks) * zoom;
+        self.blocks = blocks;
+    }
+
+    fn refresh_preview(&mut self, zoom: f32) {
+        if self.preview_stale
+            && let Some(source) = &self.draft
+        {
+            self.install_preview(markdown::parse(source), zoom);
+        }
+    }
+
     fn untitled(number: usize) -> Self {
         Self {
             nav: Default::default(),
@@ -434,6 +485,7 @@ impl Document {
             pending_end: false,
             code_scroll: HashMap::new(),
             content_height: 0.0,
+            preview_stale: false,
             draft: Some(String::new()),
             saved_source: Some(String::new()),
             disk_baseline: None,
@@ -486,6 +538,7 @@ impl Document {
             pending_end: false,
             code_scroll: HashMap::new(),
             content_height,
+            preview_stale: false,
             draft: None,
             saved_source: None,
             disk_baseline: None,
@@ -1395,11 +1448,11 @@ impl AppState {
         let source = file_text::decode(&bytes)?;
         if document.loading {
             document.nav.pending = document.anchor();
-            document.loading = false;
-            document.blocks = markdown::parse(&source);
-            document.toc = toc_from_blocks(&document.blocks);
-            (document.plain_text, document.plain_offsets) = build_plain_document(&document.blocks);
-            document.positions = Default::default();
+            document.install_preview(markdown::parse(&source), self.zoom);
+        } else {
+            // The disk read may differ from the initial preview. Reconcile once
+            // on leaving the first edit session, even if no keys were pressed.
+            document.preview_stale = true;
         }
         document.saved_source = Some(source.clone());
         document.disk_baseline = Some(bytes);
@@ -2168,19 +2221,7 @@ impl AppState {
             return Ok(());
         }
         unsafe { self.refresh_editor_state() };
-        let source = self.documents[self.active]
-            .draft
-            .clone()
-            .unwrap_or_default();
-        if let Some(document) = self.documents.get_mut(self.active) {
-            document.loading = false; // Discard stale background preview results.
-            document.code_scroll.clear();
-            document.blocks = markdown::parse(&source);
-            document.positions = Default::default();
-            document.toc = toc_from_blocks(&document.blocks);
-            (document.plain_text, document.plain_offsets) = build_plain_document(&document.blocks);
-            document.content_height = estimate_document_height(&document.blocks) * self.zoom;
-        }
+        self.documents[self.active].refresh_preview(self.zoom);
         if self.desk.source.pending {
             self.update_source();
         }
@@ -2194,9 +2235,10 @@ impl AppState {
             return;
         }
         let source = file_text::normalize(&unsafe { editor::text(self.edit_control) });
-        if let Some(document) = self.documents.get_mut(self.active) {
-            document.update_edit_status(&source);
-            document.draft = Some(source);
+        if let Some(document) = self.documents.get_mut(self.active)
+            && document.update_draft(source)
+        {
+            self.desk.source.pending = true;
             self.search.source.clear();
         }
     }
@@ -2251,7 +2293,8 @@ impl AppState {
             return Ok(true);
         }
         if self.editing && index == self.active {
-            unsafe { self.sync_editor_to_active()? };
+            // Ctrl+S needs current text, not a new preview, outline or search.
+            unsafe { self.refresh_editor_state() };
         }
         let Some(document) = self.documents.get(index) else {
             return Ok(true);
@@ -2315,13 +2358,7 @@ impl AppState {
             if from_disk {
                 // A background load still refers to the old path after Save As.
                 document.nav.pending = document.anchor();
-                document.loading = false;
-                document.blocks = markdown::parse(&source);
-                document.positions = Default::default();
-                document.toc = toc_from_blocks(&document.blocks);
-                (document.plain_text, document.plain_offsets) =
-                    build_plain_document(&document.blocks);
-                document.content_height = estimate_document_height(&document.blocks) * self.zoom;
+                document.install_preview(markdown::parse(&source), self.zoom);
             }
             document.path = target;
             document.title = document
@@ -2531,20 +2568,16 @@ impl AppState {
             if let Some(document) = self.documents.iter_mut().find(|document| {
                 document.load_id == message.id && document.path == message.path && document.loading
             }) {
-                document.loading = false;
                 if let Some(blocks) = message.blocks {
                     if document.nav.pending.is_none() && !document.pending_end {
                         document.nav.pending = document.anchor();
                     }
-                    document.toc = toc_from_blocks(&blocks);
-                    document.content_height = estimate_document_height(&blocks);
-                    (document.plain_text, document.plain_offsets) = build_plain_document(&blocks);
-                    document.blocks = blocks;
-                    document.positions = Default::default();
+                    document.install_preview(blocks, self.zoom);
                     document.modified = message.modified;
                     document.external_changed = false;
                     changed = true;
                 } else {
+                    document.loading = false;
                     document.pending_end = false;
                     unsafe {
                         self.show_toast("全文加载失败，请重新打开");
@@ -6097,8 +6130,7 @@ unsafe extern "system" fn window_proc(
             if let Some(state) = unsafe { state_mut(hwnd) } {
                 state.editor_refresh_pending = false;
                 unsafe { state.refresh_editor_state() };
-                if state.editing {
-                    state.desk.source.pending = true;
+                if state.editing && state.desk.source.pending {
                     unsafe {
                         SetTimer(Some(hwnd), rail::SOURCE_TIMER, 180, None);
                     }
