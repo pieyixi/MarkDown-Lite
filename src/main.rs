@@ -15,6 +15,7 @@ mod markdown;
 mod math;
 #[cfg(windows)]
 mod math_vector;
+mod search;
 mod settings;
 
 #[cfg(windows)]

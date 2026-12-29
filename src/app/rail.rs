@@ -204,7 +204,7 @@ impl AppState {
     }
     pub(super) fn side_len(&self) -> usize {
         if self.search.open {
-            self.search.matches.len()
+            self.search.len()
         } else if self.editing {
             self.desk.source.rows.len()
         } else {
@@ -424,7 +424,6 @@ impl AppState {
         let small = &self.formats.ui;
         let search = self.search.open;
         let match_ink = brush(t, if self.dark { 0xA6CBFF } else { 0x3547C5 })?;
-        let qlen = self.search.query.encode_utf16().count();
         let label = |text: &str, x, y, w| {
             draw_single_line_ellipsis(&self.dwrite, t, small, &muted, text, x, y, w, 22.)
         };
@@ -529,7 +528,6 @@ impl AppState {
                 )
             };
             if search {
-                let (index, offset) = self.search.matches[i];
                 let (value, range) = if self.editing {
                     let hit = self.search.editor_matches[i];
                     snippet(
@@ -538,6 +536,11 @@ impl AppState {
                         (hit.end - hit.start) as usize,
                     )
                 } else {
+                    let search::Hit {
+                        block: index,
+                        start: offset,
+                        length,
+                    } = self.search.matches[i];
                     let Some(block) = doc.blocks.get(index) else {
                         continue;
                     };
@@ -548,7 +551,7 @@ impl AppState {
                         .skip(start as usize)
                         .take(50)
                         .collect();
-                    snippet(&units, (offset - start) as usize, qlen)
+                    snippet(&units, (offset - start) as usize, length as usize)
                 };
                 let layout = ellipsis_layout(
                     &self.dwrite,

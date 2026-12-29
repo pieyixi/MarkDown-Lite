@@ -83,7 +83,7 @@ use windows_numerics::Vector2;
 
 use crate::clipboard;
 use crate::markdown::{self, Block, BlockKind, CellAlignment, InlineStyleKind};
-use crate::{editor, file_text};
+use crate::{editor, file_text, search};
 mod air;
 mod chrome;
 mod rail;
@@ -365,19 +365,6 @@ mod interaction_tests {
     }
 
     #[test]
-    fn search_ranges_point_to_exact_terms_in_utf16() {
-        assert_eq!(
-            case_insensitive_utf16_ranges("奶子和奶子", "奶子"),
-            vec![(0, 2), (3, 2)]
-        );
-        assert_eq!(
-            case_insensitive_utf16_ranges("A😀a", "a"),
-            vec![(0, 1), (3, 1)]
-        );
-        assert!(case_insensitive_utf16_ranges("正文", "").is_empty());
-    }
-
-    #[test]
     fn empty_open_button_is_centered_and_clear_of_titlebar() {
         let rect = empty_open_button_rect(1120.0, 780.0);
         assert_eq!(rect.left - rail::W, 1120.0 - rect.right);
@@ -628,14 +615,14 @@ struct SearchState {
     source: Vec<u16>,
     open: bool,
     query: String,
-    matches: Vec<(usize, u32)>,
+    matches: Vec<search::Hit>,
     editor_matches: Vec<editor::Range>,
     current: usize,
 }
 
 impl SearchState {
-    fn active_block(&self) -> Option<usize> {
-        self.matches.get(self.current).map(|hit| hit.0)
+    fn len(&self) -> usize {
+        self.matches.len() + self.editor_matches.len()
     }
 }
 
@@ -2757,8 +2744,7 @@ impl AppState {
         if !self.search.open {
             return;
         }
-        let query = self.search.query.to_lowercase();
-        if query.is_empty() {
+        if self.search.query.is_empty() {
             return;
         }
         if self.editing {
@@ -2773,38 +2759,24 @@ impl AppState {
             {
                 self.search.source.extend(draft.encode_utf16());
             }
-            self.search.matches = (0..self.search.editor_matches.len())
-                .map(|i| (i, 0))
-                .collect();
-            return;
-        }
-        if let Some(document) = self.documents.get(self.active) {
-            self.search.matches = document
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(index, block)| {
-                    case_insensitive_utf16_ranges(&block.text, &query)
-                        .into_iter()
-                        .map(move |(start, _)| (index, start))
-                })
-                .collect();
+        } else if let Some(document) = self.documents.get(self.active) {
+            self.search.matches = search::find(&document.blocks, &self.search.query);
         }
     }
 
     fn next_search_result(&mut self) {
-        if !self.search.matches.is_empty() {
-            self.search.current = (self.search.current + 1) % self.search.matches.len();
+        if self.search.len() != 0 {
+            self.search.current = (self.search.current + 1) % self.search.len();
         }
     }
 
     fn previous_search_result(&mut self) {
-        if !self.search.matches.is_empty() {
+        if self.search.len() != 0 {
             self.search.current = self
                 .search
                 .current
                 .checked_sub(1)
-                .unwrap_or(self.search.matches.len() - 1);
+                .unwrap_or(self.search.len() - 1);
         }
     }
 
@@ -2917,7 +2889,12 @@ impl AppState {
             }
             return;
         }
-        let Some(&(block_index, start)) = self.search.matches.get(self.search.current) else {
+        let Some(&search::Hit {
+            block: block_index,
+            start,
+            ..
+        }) = self.search.matches.get(self.search.current)
+        else {
             return;
         };
         self.documents[self.active].before_jump();
@@ -4270,19 +4247,12 @@ impl AppState {
             + first.checked_sub(1).map_or(0., |i| cache.ends[i]);
         let selection = self.selection_range();
         for (block_index, block) in document.blocks.iter().enumerate().skip(first) {
-            let is_search_hit = self.search.open
-                && self
-                    .search
-                    .active_block()
-                    .is_some_and(|index| index == block_index);
-            let active_match = if is_search_hit {
-                self.search
-                    .matches
-                    .get(self.search.current)
-                    .map(|pair| pair.1)
-            } else {
-                None
-            };
+            let active_match = self
+                .search
+                .matches
+                .get(self.search.current)
+                .filter(|hit| hit.block == block_index)
+                .map(|hit| hit.start);
             let global_block_start = document
                 .plain_offsets
                 .get(block_index)
@@ -4482,8 +4452,12 @@ impl AppState {
                                 &search_term_current,
                                 active_match,
                                 &cell.layout,
-                                cell.value,
-                                &self.search.query,
+                                search::in_span(
+                                    &self.search.matches,
+                                    block_index,
+                                    cell.offset,
+                                    len,
+                                ),
                                 x,
                                 cy,
                                 cell.offset,
@@ -4561,7 +4535,6 @@ impl AppState {
                 height: layout_height,
                 marker,
             } = self.paragraph(block, content_width)?;
-            let prefix_utf16 = 0;
             let display = &block.text;
             let len = display.encode_utf16().count() as u32;
             let code = matches!(block.kind, BlockKind::Code(_));
@@ -4713,11 +4686,10 @@ impl AppState {
                                 &search_term_current,
                                 active_match,
                                 &layout,
-                                &block.text,
-                                &self.search.query,
+                                search::in_span(&self.search.matches, block_index, 0, len),
                                 text_x,
                                 text_y,
-                                prefix_utf16,
+                                0,
                             );
                         }
                         draw_selection_highlight(
@@ -4936,11 +4908,10 @@ impl AppState {
                                 &search_term_current,
                                 active_match,
                                 &layout,
-                                &block.text,
-                                &self.search.query,
+                                search::in_span(&self.search.matches, block_index, 0, len),
                                 left + inset,
                                 y,
-                                prefix_utf16,
+                                0,
                             );
                         }
                         draw_selection_highlight(
@@ -5255,29 +5226,6 @@ fn draw_selection_highlight(
     }
 }
 
-fn case_insensitive_utf16_ranges(value: &str, query: &str) -> Vec<(u32, u32)> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let lowered_value = value.to_lowercase();
-    let lowered_query = query.to_lowercase();
-    if lowered_query.is_empty() {
-        return Vec::new();
-    }
-    let mut end = 0;
-    let mut units = 0;
-    lowered_value
-        .match_indices(&lowered_query)
-        .map(|(index, term)| {
-            let start = units + lowered_value[end..index].encode_utf16().count() as u32;
-            let len = term.encode_utf16().count() as u32;
-            end = index + term.len();
-            units = start + len;
-            (start, len)
-        })
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_search_term_highlights(
     target: &ID2D1DCRenderTarget,
@@ -5285,14 +5233,15 @@ fn draw_search_term_highlights(
     current: &ID2D1SolidColorBrush,
     active: Option<u32>,
     layout: &IDWriteTextLayout,
-    value: &str,
-    query: &str,
+    hits: &[search::Hit],
     origin_x: f32,
     origin_y: f32,
     prefix_utf16: u32,
 ) {
-    for (start, length) in case_insensitive_utf16_ranges(value, query) {
-        let brush = if active == Some(start + prefix_utf16) {
+    for hit in hits {
+        let start = hit.start - prefix_utf16;
+        let length = hit.length;
+        let brush = if active == Some(hit.start) {
             current
         } else {
             normal
