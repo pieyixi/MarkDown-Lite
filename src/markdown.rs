@@ -66,6 +66,9 @@ pub struct Block {
 struct MathText {
     text: String,
     formulas: Vec<String>,
+    // Display delimiters inside a single-line container must not insert
+    // paragraph breaks around the formula.
+    inline_ranges: Vec<std::ops::Range<usize>>,
     // Byte offsets in transformed and original text, on each side of a formula.
     boundaries: Vec<(usize, usize)>,
 }
@@ -95,12 +98,31 @@ impl MathText {
                     continue;
                 }
             };
-            let Some(relative) = prose[i + 2..].find(closer) else {
-                // A code section is a hard boundary for unmatched math.
+            let inside = self.inline_ranges.partition_point(|r| r.end <= base + i);
+            let container = self
+                .inline_ranges
+                .get(inside)
+                .filter(|r| r.contains(&(base + i)));
+            // Only search within this cell, heading or link. A missing closer
+            // must not consume a later formula or cause repeated full scans.
+            let limit = container.map_or(prose.len(), |r| (r.end - base).min(prose.len()));
+            let Some(relative) = prose.get(i + 2..limit).and_then(|rest| rest.find(closer)) else {
+                if container.is_some() {
+                    i += 2;
+                    continue;
+                }
                 break;
             };
             let end = i + 2 + relative;
             self.text.push_str(&prose[start..i]);
+            if container.is_some() {
+                self.text.push_str("$$");
+                self.text.push_str(&prose[i + 2..end]);
+                self.text.push_str("$$");
+                i = end + 2;
+                start = i;
+                continue;
+            }
             self.boundaries.push((self.text.len(), base + i));
             self.text.push_str("\n\nMDMATHBLOCK\n\n");
             self.formulas.push(prose[i + 2..end].trim().to_owned());
@@ -126,6 +148,18 @@ fn prepare_math(source: &str, options: Options) -> Option<MathText> {
     // quoted examples, arbitrary backtick runs and indented code.
     for (event, range) in Parser::new_ext(source, options - Options::ENABLE_MATH).into_offset_iter()
     {
+        if matches!(
+            event,
+            Event::Start(
+                Tag::TableCell | Tag::Heading { .. } | Tag::Link { .. } | Tag::Image { .. }
+            )
+        ) && result
+            .inline_ranges
+            .last()
+            .is_none_or(|r| r.end <= range.start)
+        {
+            result.inline_ranges.push(range.clone());
+        }
         if matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_))
             && range.start >= cursor
         {
@@ -519,6 +553,18 @@ pub fn parse(source: &str) -> Vec<Block> {
                     pending.finish_style(InlineStyleKind::Code);
                 }
             }
+            Event::InlineMath(value) | Event::DisplayMath(value) if pending_image.is_some() => {
+                if let Some((_, alt)) = pending_image.as_mut() {
+                    alt.push_str(&math::inline_text(&value));
+                }
+            }
+            Event::DisplayMath(value)
+                if table_row
+                    || pending.active_link.is_some()
+                    || matches!(pending.kind, Some(BlockKind::Heading(_))) =>
+            {
+                pending.push(&math::inline_text(&value));
+            }
             Event::InlineMath(value) => {
                 pending.push(&math::inline_text(&value));
             }
@@ -794,6 +840,46 @@ E_T = \max\left(0,\frac{\Re\{T X^*\}}{|X|^2+\epsilon}\right).
         assert!(formulas.iter().all(|block| block.math_source.is_some()));
         assert!(blocks[0].text.contains("s\u{302}₁"));
         assert!(!blocks[0].text.contains('\\'));
+    }
+
+    #[test]
+    fn formulas_do_not_split_tables_or_eat_neighboring_cells() {
+        let b = parse(
+            "| 甲 | 乙 | 丙 |\n|--|--|--|\n| 前 $$x^2$$ 后 | \\[y_1\\] | `$$raw$$` |\n| A | B | C |\n\n# 尾",
+        );
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert_eq!(b[1].kind, BlockKind::TableRow(false));
+        assert_eq!(b[1].text, "前 x² 后\u{1f}y₁\u{1f}$$raw$$\u{1f}");
+        assert_eq!(b[2].text, "A\u{1f}B\u{1f}C\u{1f}");
+        assert_eq!(b[3].source_line, 5);
+    }
+
+    #[test]
+    fn unmatched_cell_delimiters_do_not_consume_following_math() {
+        let b = parse("| A | B |\n|--|--|\n| $$a | b$$ |\n\n$$c$$\n\n# 结尾");
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert_eq!(b[1].text, "$$a\u{1f}b$$\u{1f}");
+        assert_eq!(b[2].math_source.as_deref(), Some("c"));
+        assert_eq!(b[3].source_line, 6);
+    }
+
+    #[test]
+    fn formula_alt_stays_with_image() {
+        let b = parse("![示例 $$x_1$$](plot.png)\n\n正文");
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].text, "示例 x₁");
+        assert_eq!(b[1].source_line, 2);
+    }
+
+    #[test]
+    fn formulas_in_headings_and_links_are_inline() {
+        let b = parse("## 对照 $$x^2$$ 后文\n\n[看 $$a_1$$](a.md)\n\n$$z$$");
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0].text, "对照 x² 后文");
+        assert_eq!(b[1].text, "看 a₁");
+        assert_eq!(b[1].links[0].target, "a.md");
+        assert_eq!(b[2].math_source.as_deref(), Some("z"));
+        assert_eq!(b[2].source_line, 4);
     }
 
     #[test]
