@@ -5,3 +5,10 @@ A small Markdown reader for Windows x64 with a basic editor and a Simplified Chi
 [Download](https://github.com/pieyixi/MarkDown-Lite/releases/latest) and run `MarkDown.exe`. Press `Ctrl+O` to open a file or `Ctrl+E` to switch between reading and editing.
 
 To build on Windows, install Rust with rustup and MinGW-w64, then run `cargo build --release --locked`.
+
+On a Linux host with stable Rust, run the portable parser and settings tests with
+`cargo +stable test --locked --target x86_64-unknown-linux-gnu`.
+For a Windows x64 cross-build, install MinGW-w64 and the Rust
+`x86_64-pc-windows-gnu` target, then run
+`WINDRES=x86_64-w64-mingw32-windres cargo +stable build --release --locked`.
+Run the complete suite with `cargo test --locked` on Windows.

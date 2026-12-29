@@ -1,15 +1,25 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(test, not(windows)), allow(dead_code))]
 
+#[cfg(not(any(windows, test)))]
+compile_error!("MarkDown requires Windows. Use cargo test for portable core tests.");
+
+#[cfg(windows)]
 mod app;
+#[cfg(windows)]
 mod clipboard;
+#[cfg(windows)]
 mod editor;
 mod markdown;
 mod math;
+#[cfg(windows)]
 mod math_vector;
 mod settings;
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 fn main() {
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if let Err(error) = app::run(paths) {
