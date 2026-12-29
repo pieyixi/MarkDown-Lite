@@ -11,6 +11,7 @@ mod clipboard;
 #[cfg(windows)]
 mod editor;
 mod file_text;
+mod json;
 mod links;
 mod markdown;
 mod math;

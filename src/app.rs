@@ -4743,7 +4743,7 @@ impl AppState {
                             text_x,
                             text_y,
                             global_block_start,
-                            display.encode_utf16().count() as u32,
+                            len,
                             selection,
                         );
                         target.DrawTextLayout(
@@ -4789,7 +4789,7 @@ impl AppState {
                         origin_x: text_x,
                         origin_y: text_y,
                         global_start_utf16: global_block_start,
-                        length_utf16: display.encode_utf16().count() as u32,
+                        length_utf16: len,
                     });
                 }
                 if y + box_height > self.top() && y < height {
@@ -4966,7 +4966,7 @@ impl AppState {
                             left + inset,
                             y,
                             global_block_start,
-                            display.encode_utf16().count() as u32,
+                            len,
                             selection,
                         );
                         target.DrawTextLayout(
@@ -4991,7 +4991,7 @@ impl AppState {
                         origin_x: left + inset,
                         origin_y: y,
                         global_start_utf16: global_block_start,
-                        length_utf16: display.encode_utf16().count() as u32,
+                        length_utf16: len,
                     });
                 }
                 y += layout_height;
@@ -5413,69 +5413,22 @@ fn apply_json_highlighting(
     string_brush: &ID2D1SolidColorBrush,
     number_brush: &ID2D1SolidColorBrush,
 ) -> Result<()> {
-    let utf16_at = |byte_index: usize| source[..byte_index].encode_utf16().count() as u32;
-    let bytes = source.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'"' {
-            let start = index;
-            index += 1;
-            while index < bytes.len() {
-                if bytes[index] == b'\\' {
-                    index = (index + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[index] == b'"' {
-                    index += 1;
-                    break;
-                }
-                index += 1;
-            }
-            let mut next = index;
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
-            }
-            let brush = if next < bytes.len() && bytes[next] == b':' {
-                key_brush
-            } else {
-                string_brush
-            };
-            unsafe {
-                layout.SetDrawingEffect(
-                    brush,
-                    DWRITE_TEXT_RANGE {
-                        startPosition: utf16_at(start),
-                        length: utf16_at(index) - utf16_at(start),
-                    },
-                )?;
-            }
-            continue;
+    use crate::json::{self, Token};
+    for (token, start, length) in json::spans(source) {
+        let brush = match token {
+            Token::Key => key_brush,
+            Token::String => string_brush,
+            Token::Number => number_brush,
+        };
+        unsafe {
+            layout.SetDrawingEffect(
+                brush,
+                DWRITE_TEXT_RANGE {
+                    startPosition: start,
+                    length,
+                },
+            )?;
         }
-        if bytes[index].is_ascii_digit()
-            || (bytes[index] == b'-'
-                && index + 1 < bytes.len()
-                && bytes[index + 1].is_ascii_digit())
-        {
-            let start = index;
-            index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_digit()
-                    || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
-            {
-                index += 1;
-            }
-            unsafe {
-                layout.SetDrawingEffect(
-                    number_brush,
-                    DWRITE_TEXT_RANGE {
-                        startPosition: utf16_at(start),
-                        length: utf16_at(index) - utf16_at(start),
-                    },
-                )?;
-            }
-            continue;
-        }
-        index += 1;
     }
     Ok(())
 }
