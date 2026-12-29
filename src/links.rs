@@ -29,6 +29,20 @@ fn decode(value: &str) -> Option<String> {
     (!text.chars().any(char::is_control)).then_some(text)
 }
 
+pub fn local_image(document: &Path, source: &str) -> Option<PathBuf> {
+    let decoded = decode(source)?;
+    let name = decoded.replace('\\', "/");
+    if name.starts_with("//") || name.contains("://") {
+        return None;
+    }
+    let candidate = PathBuf::from(name);
+    if candidate.is_absolute() {
+        Some(candidate)
+    } else {
+        Some(document.parent()?.join(candidate))
+    }
+}
+
 pub fn resolve(current: &Path, target: &str) -> Option<Destination> {
     if target.is_empty() || target.chars().any(char::is_control) {
         return None;
@@ -165,5 +179,22 @@ mod tests {
         assert_eq!(heading(&b, "hello-world-1-1"), Some(3));
         assert_eq!(heading(&b, "hello-world-2"), Some(4));
         assert_eq!(heading(&b, "missing"), None);
+    }
+
+    #[test]
+    fn local_images_decode_spaces_and_do_not_resolve_unc_or_web_paths() {
+        let doc = Path::new("docs/file.md");
+        assert_eq!(
+            local_image(doc, "images/图%20一.png"),
+            Some(PathBuf::from("docs/images/图 一.png"))
+        );
+        for name in [
+            "%2F%2Fhost/x.png",
+            r"\\host\a.png",
+            "https://example.org/a.jpg",
+            "%00",
+        ] {
+            assert!(local_image(doc, name).is_none());
+        }
     }
 }

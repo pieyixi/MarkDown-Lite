@@ -375,7 +375,7 @@ impl AppState {
         &self,
         source: &str,
         width: f32,
-    ) -> Result<(Option<VectorFormula>, f32, f32)> {
+    ) -> Result<(Option<Rc<VectorFormula>>, f32, f32)> {
         let formula = self.load_math(source);
         let mut size = 22. * self.zoom;
         let h = if let Some(formula) = &formula {

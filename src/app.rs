@@ -1,3 +1,4 @@
+use crate::cache::{self, Cache};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -8,6 +9,7 @@ use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -44,8 +46,9 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SetBkColor, SetTextColor, UpdateWindow,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, IWICPalette,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    IWICPalette, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -1163,8 +1166,8 @@ struct AppState {
     toast: Option<(String, Instant)>,
     copied_code: Option<(usize, Instant)>,
     wic: RefCell<Option<IWICImagingFactory>>,
-    image_cache: RefCell<HashMap<PathBuf, ImageAsset>>,
-    math_cache: RefCell<HashMap<u64, VectorFormula>>,
+    image_cache: RefCell<Cache<PathBuf, ImageAsset>>,
+    math_cache: RefCell<Cache<u64, Option<Rc<VectorFormula>>>>,
     math_geometry: RefCell<GeometryCache>,
     remote_images: HashMap<String, PathBuf>,
     remote_pending: HashSet<String>,
@@ -1265,8 +1268,8 @@ impl AppState {
             toast: None,
             copied_code: None,
             wic: RefCell::new(None),
-            image_cache: RefCell::new(HashMap::new()),
-            math_cache: RefCell::new(HashMap::new()),
+            image_cache: RefCell::new(Cache::new(64, 96 * 1024 * 1024)),
+            math_cache: RefCell::new(Cache::new(256, 256)),
             math_geometry: RefCell::new(GeometryCache::default()),
             remote_images: HashMap::new(),
             remote_pending: HashSet::new(),
@@ -2486,8 +2489,7 @@ impl AppState {
     }
 
     fn load_image(&self, target: &ID2D1DCRenderTarget, path: &Path) -> Option<ImageAsset> {
-        let key = path.to_path_buf();
-        if let Some(asset) = self.image_cache.borrow().get(&key) {
+        if let Some(asset) = self.image_cache.borrow_mut().get(path) {
             return Some(asset.clone());
         }
         let factory = if let Some(factory) = self.wic.borrow().as_ref() {
@@ -2499,7 +2501,7 @@ impl AppState {
             *self.wic.borrow_mut() = Some(created.clone());
             created
         };
-        let path_wide = wide(&path.to_string_lossy());
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let decoder = unsafe {
             factory
                 .CreateDecoderFromFilename(
@@ -2511,11 +2513,25 @@ impl AppState {
                 .ok()?
         };
         let frame = unsafe { decoder.GetFrame(0).ok()? };
+        let (mut width, mut height) = (0, 0);
+        unsafe { frame.GetSize(&mut width, &mut height).ok()? };
+        let (w, h) = cache::image_size(width, height, unsafe { target.GetMaximumBitmapSize() })?;
+        let source: IWICBitmapSource = if (w, h) == (width, height) {
+            frame.into()
+        } else {
+            let scaler = unsafe { factory.CreateBitmapScaler().ok()? };
+            unsafe {
+                scaler
+                    .Initialize(&frame, w, h, WICBitmapInterpolationModeFant)
+                    .ok()?
+            };
+            scaler.into()
+        };
         let converter = unsafe { factory.CreateFormatConverter().ok()? };
         unsafe {
             converter
                 .Initialize(
-                    &frame,
+                    &source,
                     &GUID_WICPixelFormat32bppPBGRA,
                     WICBitmapDitherTypeNone,
                     None::<&IWICPalette>,
@@ -2531,21 +2547,25 @@ impl AppState {
             width: size.width.max(1.0),
             height: size.height.max(1.0),
         };
-        self.image_cache.borrow_mut().insert(key, asset.clone());
+        self.image_cache.borrow_mut().insert(
+            path.to_owned(),
+            asset.clone(),
+            w as usize * h as usize * 4,
+        );
         Some(asset)
     }
 
-    fn load_math(&self, source: &str) -> Option<VectorFormula> {
+    fn load_math(&self, source: &str) -> Option<Rc<VectorFormula>> {
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
         self.dark.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(formula) = self.math_cache.borrow().get(&key) {
-            return Some(formula.clone());
+        if let Some(formula) = self.math_cache.borrow_mut().get(&key) {
+            return formula.clone();
         }
-        let formula = VectorFormula::new(source, self.dark).ok()?;
-        self.math_cache.borrow_mut().insert(key, formula.clone());
-        Some(formula)
+        let formula = VectorFormula::new(source, self.dark).ok().map(Rc::new);
+        self.math_cache.borrow_mut().insert(key, formula.clone(), 1);
+        formula
     }
 
     fn queue_remote_image(&mut self, url: String) {
@@ -2729,6 +2749,8 @@ impl AppState {
         self.documents[index].remember(&mut self.settings);
         self.documents.remove(index);
         if self.documents.is_empty() {
+            self.image_cache.borrow_mut().clear();
+            self.math_cache.borrow_mut().clear();
             self.desk.focus = false;
             self.editing = false;
             self.edit_control = HWND::default();
@@ -2784,6 +2806,7 @@ impl AppState {
         let scroll = current.scroll;
         if let Ok(mut replacement) = Document::open(path) {
             replacement.scroll = scroll;
+            self.image_cache.borrow_mut().clear();
             let background_path = replacement.loading.then(|| replacement.path.clone());
             unsafe { release_document_editor(&mut self.documents[self.active]) };
             self.documents[self.active] = replacement;
@@ -4375,16 +4398,7 @@ impl AppState {
                 let local_path = if remote {
                     self.remote_images.get(source).cloned()
                 } else {
-                    let candidate = PathBuf::from(source);
-                    Some(if candidate.is_absolute() {
-                        candidate
-                    } else {
-                        document
-                            .path
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(candidate)
-                    })
+                    crate::links::local_image(&document.path, source)
                 };
                 let defer_local_image = !remote && self.first_paint.is_none();
                 let asset = if defer_local_image || y + reserved_height < self.top() || y > height {

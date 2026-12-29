@@ -6,6 +6,7 @@ compile_error!("MarkDown requires Windows. Use cargo test for portable core test
 
 #[cfg(windows)]
 mod app;
+mod cache;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
