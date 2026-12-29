@@ -308,6 +308,32 @@ fn heading_number(level: HeadingLevel) -> u8 {
 
 /// 预览、目录和复制共用这份显示列表，编辑器始终保留原文。
 pub fn parse(source: &str) -> Vec<Block> {
+    collect(source, false)
+}
+
+/// Use the same math, HTML and inline rules as the preview. During typing
+/// skip building body blocks, links, code strings and table cells.
+pub fn headings(source: &str, preview: Option<&[Block]>) -> Vec<(usize, u8, String)> {
+    let parsed;
+    let blocks = if let Some(known) = preview {
+        known
+    } else {
+        parsed = collect(source, true);
+        &parsed
+    };
+    blocks
+        .iter()
+        .filter_map(|b| {
+            if let BlockKind::Heading(level) = b.kind {
+                Some((b.source_line, level, b.text.replace(['\r', '\n'], " ")))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn collect(source: &str, outline_only: bool) -> Vec<Block> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_FOOTNOTES);
@@ -344,7 +370,16 @@ pub fn parse(source: &str) -> Vec<Block> {
         b = next_b;
     }
     let (mut cursor, mut line) = (0, 0);
+    let mut in_heading_or_html = false;
     for (event, range) in Parser::new_ext(normalized, options).into_offset_iter() {
+        if outline_only {
+            match event {
+                Event::Start(Tag::Heading { .. } | Tag::HtmlBlock) => in_heading_or_html = true,
+                Event::End(TagEnd::Heading(_) | TagEnd::HtmlBlock) => in_heading_or_html = false,
+                _ if !in_heading_or_html => continue,
+                _ => {}
+            }
+        }
         // End tags may point back to the start of a container.
         if range.start > cursor {
             line += normalized.as_bytes()[cursor..range.start]
@@ -576,7 +611,7 @@ pub fn parse(source: &str) -> Vec<Block> {
                 block.source_line = source_line;
                 blocks.push(block);
             }
-            Event::Html(value) => html.raw(&value, &mut pending, &mut blocks),
+            Event::Html(value) => html.raw(&value, source_line, &mut pending, &mut blocks),
             Event::InlineHtml(value) => html.inline(&value, &mut pending),
             Event::SoftBreak => pending.push(" "),
             Event::HardBreak => pending.push("\n"),
@@ -652,6 +687,34 @@ mod tests {
         );
         let image = parse("![图](a.png)\n\n> 内容\n\n# 后文");
         assert_eq!(image.last().unwrap().source_line, 4);
+    }
+
+    #[test]
+    fn editor_outline_matches_preview_with_html_code_and_display_math() {
+        let source = "正文😀\n\n<center>\n## **甲** &amp; 乙\n### 下节<br>补充\n</center>\n\n$$\n# 假标题\n$$\n\n```\n## 示例\n```\n\n结尾 $x^2$\n---";
+        let expected = vec![
+            (3, 2, "甲 & 乙".into()),
+            (4, 3, "下节 补充".into()),
+            (15, 2, "结尾 x²".into()),
+        ];
+        assert_eq!(headings(source, None), expected);
+        assert_eq!(headings(source, Some(&parse(source))), expected);
+        for text in [
+            include_str!("../tools/reading-fixture.md"),
+            "# 甲\n\n> ### 乙\n\n- ## 丙",
+            "<h2>标题</h2>\n<p>正文</p>",
+        ] {
+            assert_eq!(headings(text, None), headings(text, Some(&parse(text))));
+        }
+    }
+
+    #[test]
+    fn html_heading_after_body_has_its_own_source_line() {
+        let source = "<div>\n前文\n<h2>转折</h2>\n尾文\n## 总结\n</div>";
+        assert_eq!(
+            headings(source, None),
+            vec![(2, 2, "转折".into()), (4, 2, "总结".into())]
+        );
     }
 
     #[test]

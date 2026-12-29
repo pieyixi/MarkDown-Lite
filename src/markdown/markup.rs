@@ -198,12 +198,19 @@ impl Flow {
     }
 
     // CommonMark 将块级 HTML 整行交给调用者，可能一行有多个容器和标题。
-    pub(super) fn raw(&mut self, line: &str, p: &mut Pending, out: &mut Vec<Block>) {
+    pub(super) fn raw(
+        &mut self,
+        line: &str,
+        source_line: usize,
+        p: &mut Pending,
+        out: &mut Vec<Block>,
+    ) {
         let mut line = line.trim_end_matches(['\r', '\n']);
         let at_start = line.trim_start();
         let hashes = at_start.bytes().take_while(|c| *c == b'#').count();
         if (1..=6).contains(&hashes) && at_start[hashes..].starts_with(' ') {
             p.finish(out);
+            p.source_line = source_line;
             p.begin(BlockKind::Heading(hashes as u8));
             p.alignment = self.alignment();
             line = at_start[hashes..].trim_start();
@@ -227,6 +234,7 @@ impl Flow {
                 match name.as_str() {
                     "center" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         p.finish(out);
+                        p.source_line = source_line;
                         if close {
                             if let Some(index) =
                                 self.containers.iter().rposition(|(n, _)| *n == name)
@@ -248,7 +256,11 @@ impl Flow {
                     }
                     "hr" => {
                         p.finish(out);
-                        out.push(Block::new(BlockKind::Rule, ""));
+                        p.source_line = source_line;
+                        out.push(Block {
+                            source_line,
+                            ..Block::new(BlockKind::Rule, "")
+                        });
                     }
                     _ => {
                         p.begin(BlockKind::Paragraph);
@@ -293,6 +305,7 @@ impl Flow {
                 .any(|(name, _)| name.starts_with('h'))
         {
             p.finish(out);
+            p.source_line = source_line;
         }
     }
 }

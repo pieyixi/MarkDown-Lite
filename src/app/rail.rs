@@ -71,51 +71,20 @@ impl SourceIndex {
     pub(super) fn line_at(&self, pos: i32) -> usize {
         self.starts.partition_point(|&v| v <= pos).saturating_sub(1)
     }
-    fn build(text: &str) -> Self {
-        use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-        let mut s = Self::default();
-        let mut byte_starts = vec![0];
-        s.starts.push(0);
+    fn build(text: &str, preview: Option<&[Block]>) -> Self {
+        let mut starts = vec![0];
         let mut pos = 0;
-        for (i, c) in text.char_indices() {
+        for c in text.chars() {
             pos += c.len_utf16() as i32;
             if c == '\n' {
-                byte_starts.push(i + 1);
-                s.starts.push(pos);
+                starts.push(pos);
             }
         }
-        let mut title = None;
-        for (e, range) in Parser::new_ext(
-            text,
-            Options::ENABLE_GFM
-                | Options::ENABLE_TABLES
-                | Options::ENABLE_STRIKETHROUGH
-                | Options::ENABLE_TASKLISTS,
-        )
-        .into_offset_iter()
-        {
-            match e {
-                Event::Start(Tag::Heading { level, .. }) => {
-                    let line = byte_starts.partition_point(|&b| b <= range.start) - 1;
-                    title = Some((line, level as u8, String::new()));
-                }
-                Event::Text(v) | Event::Code(v) => {
-                    if let Some((_, _, t)) = &mut title {
-                        t.push_str(&v)
-                    }
-                }
-                Event::End(TagEnd::Heading(_)) => {
-                    if let Some(mut item) = title.take() {
-                        if item.2.is_empty() {
-                            item.2.push_str("未命名标题")
-                        }
-                        s.rows.push(item);
-                    }
-                }
-                _ => (),
-            }
+        Self {
+            rows: markdown::headings(text, preview),
+            starts,
+            ..Default::default()
         }
-        s
     }
 }
 impl AppState {
@@ -160,12 +129,10 @@ impl AppState {
         if !self.editing {
             return;
         }
-        if let Some(text) = self
-            .documents
-            .get(self.active)
-            .and_then(|d| d.draft.as_deref())
+        if let Some(doc) = self.documents.get(self.active)
+            && let Some(text) = doc.draft.as_deref()
         {
-            let mut s = SourceIndex::build(text);
+            let mut s = SourceIndex::build(text, (!doc.preview_stale).then_some(&doc.blocks));
             s.scroll = self.desk.source.scroll;
             self.desk.source = s;
         }
@@ -613,7 +580,7 @@ mod tests {
     #[test]
     fn source_lines_ignore_wrap_and_code() {
         let text = "前言🌱\n```\n# ignore\n```\n## **标题**\n\n内容\n---";
-        let s = SourceIndex::build(text);
+        let s = SourceIndex::build(text, None);
         assert_eq!(s.rows, vec![(4, 2, "标题".into()), (6, 2, "内容".into())]);
         assert_eq!(
             s.position(4),
