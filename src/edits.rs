@@ -205,9 +205,11 @@ mod tests {
     #[test]
     fn rejects_stale_overlapping_and_split_surrogate_ranges() {
         let text: Vec<_> = "😀xy".encode_utf16().collect();
-        for ranges in [vec![0..1], vec![0..3, 2..4], vec![3..5], vec![], vec![2..2]] {
-            assert!(replacement(&text, &text, ranges.into_iter(), &[]).is_err());
+        for range in [0..1, 3..5, 2..2] {
+            assert!(replacement(&text, &text, std::iter::once(range), &[]).is_err());
         }
+        assert!(replacement(&text, &text, [0..3, 2..4].into_iter(), &[]).is_err());
+        assert!(replacement(&text, &text, std::iter::empty(), &[]).is_err());
         assert!(replacement(&[65], &[66], std::iter::once(0..1), &[]).is_err());
     }
 }

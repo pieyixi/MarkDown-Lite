@@ -29,7 +29,8 @@ pub(super) fn editor_backdrop(t: &ID2D1DCRenderTarget, edit: HWND) -> Option<ID2
         let dc = CreateCompatibleDC(None);
         let result = if !dc.is_invalid() && !bits.is_null() {
             let original = SelectObject(dc, dib.into());
-            let bitmap = if original.is_invalid() {
+
+            if original.is_invalid() {
                 None
             } else {
                 SendMessageW(
@@ -51,8 +52,7 @@ pub(super) fn editor_backdrop(t: &ID2D1DCRenderTarget, edit: HWND) -> Option<ID2
                 let _ = SelectObject(dc, original);
                 t.CreateBitmap(size, Some(bits), size.width * 4, &props)
                     .ok()
-            };
-            bitmap
+            }
         } else {
             None
         };
@@ -717,10 +717,8 @@ impl AppState {
                     let extent =
                         ((thumb_value - lo) / (hi - lo)).clamp(0., 1.) * (q.right - q.left);
                     fill(t, &border, rect(q.left, y - 2., q.right - q.left, 4.), 2.);
-                    if extent > 0. {
-                        if n != 5 || v != 0. {
-                            fill(t, &accent, rect(q.left, y - 2., extent, 4.), 2.)
-                        }
+                    if extent > 0. && (n != 5 || v != 0.) {
+                        fill(t, &accent, rect(q.left, y - 2., extent, 4.), 2.)
                     }
                     let hover = self.control_hover_amount(ControlId::Slide(n));
                     let dragging = self.desk.slider == Some(n);

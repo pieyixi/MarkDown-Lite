@@ -103,54 +103,6 @@ impl AppState {
 
 pub(super) const TOC_ROW: f32 = 37.;
 pub(super) const TOC_FOOT: f32 = 72.;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn outline_keeps_nested_fold_and_jump_identity() {
-        let mut tree = toc_from_blocks(&markdown::parse(
-            "## A\n#### A1\n##### A11\n### A2\n## B\n# C",
-        ));
-        assert_eq!(tree.rows, [(0, 1), (1, 1), (2, 1), (1, 1), (0, 2), (0, 3)]);
-        tree.fold(1);
-        tree.fold(0);
-        assert_eq!(tree.visible, [0, 4, 5]);
-        tree.fold(0);
-        assert_eq!(tree.visible, [0, 1, 3, 4, 5]);
-        assert_eq!(tree.get(2).unwrap().title, "A2");
-        tree.fold(1);
-        assert_eq!(tree.len(), 6);
-    }
-    #[test]
-    fn air_reference_layout_and_controls() {
-        let tabs = calculate_tab_geometry(2, 0, 1586.);
-        assert_eq!(sidebar_width(1586.), 291.);
-        assert_eq!(tabs.tab_left, 66.);
-        assert_eq!(tabs.slot(205.), Some(0));
-        assert_eq!(tabs.slot(345.), Some(1));
-    }
-    #[test]
-    fn no_tab_collision_on_resize() {
-        for width in (680..=2200).step_by(7) {
-            let w = width as f32;
-            for count in [0, 1, 2, 3, 7, 20] {
-                for current in 0..count.max(1) {
-                    let g = calculate_tab_geometry(count, current, w);
-                    assert!(plus(g).right <= tools_start(w));
-                    if count == 0 {
-                        continue;
-                    }
-                    assert!(current >= g.start && current < g.start + g.visible);
-                    for j in 0..g.visible {
-                        let x = g.tab_left + g.offset(j + 1) - 34.;
-                        assert_eq!(g.slot(x), Some(j));
-                    }
-                }
-            }
-        }
-    }
-}
 pub(super) fn sidebar_width(width: f32) -> f32 {
     (width * 0.22).clamp(220., 291.)
 }
@@ -466,5 +418,53 @@ impl AppState {
             fill(t, &blue, rect(p.left + 20., y + 9., w * ratio, 2.5), 1.25);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn outline_keeps_nested_fold_and_jump_identity() {
+        let mut tree = toc_from_blocks(&markdown::parse(
+            "## A\n#### A1\n##### A11\n### A2\n## B\n# C",
+        ));
+        assert_eq!(tree.rows, [(0, 1), (1, 1), (2, 1), (1, 1), (0, 2), (0, 3)]);
+        tree.fold(1);
+        tree.fold(0);
+        assert_eq!(tree.visible, [0, 4, 5]);
+        tree.fold(0);
+        assert_eq!(tree.visible, [0, 1, 3, 4, 5]);
+        assert_eq!(tree.get(2).unwrap().title, "A2");
+        tree.fold(1);
+        assert_eq!(tree.len(), 6);
+    }
+    #[test]
+    fn air_reference_layout_and_controls() {
+        let tabs = calculate_tab_geometry(2, 0, 1586.);
+        assert_eq!(sidebar_width(1586.), 291.);
+        assert_eq!(tabs.tab_left, 66.);
+        assert_eq!(tabs.slot(205.), Some(0));
+        assert_eq!(tabs.slot(345.), Some(1));
+    }
+    #[test]
+    fn no_tab_collision_on_resize() {
+        for width in (680..=2200).step_by(7) {
+            let w = width as f32;
+            for count in [0, 1, 2, 3, 7, 20] {
+                for current in 0..count.max(1) {
+                    let g = calculate_tab_geometry(count, current, w);
+                    assert!(plus(g).right <= tools_start(w));
+                    if count == 0 {
+                        continue;
+                    }
+                    assert!(current >= g.start && current < g.start + g.visible);
+                    for j in 0..g.visible {
+                        let x = g.tab_left + g.offset(j + 1) - 34.;
+                        assert_eq!(g.slot(x), Some(j));
+                    }
+                }
+            }
+        }
     }
 }

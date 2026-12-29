@@ -452,7 +452,7 @@ impl AppState {
             return;
         };
         let g = self.tab_geometry(width);
-        let slot = if y >= 0. && y < TOP_BAR && (x - origin).abs() > 6. {
+        let slot = if (0. ..TOP_BAR).contains(&y) && (x - origin).abs() > 6. {
             if x < g.tab_left {
                 Some(g.start.saturating_sub(1))
             } else if x >= g.tab_right {

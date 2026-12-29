@@ -1,4 +1,4 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![cfg_attr(all(test, not(windows)), allow(dead_code))]
 
 #[cfg(not(any(windows, test)))]

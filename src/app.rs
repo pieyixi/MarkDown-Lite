@@ -3944,7 +3944,6 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-
     fn draw_window_buttons(
         &self,
         target: &ID2D1DCRenderTarget,
@@ -5838,10 +5837,10 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_REPLACE => {
-            if let Some(s) = unsafe { state_mut(hwnd) } {
-                if let Err(e) = s.open_replace() {
-                    unsafe { s.show_toast(e) }
-                }
+            if let Some(s) = unsafe { state_mut(hwnd) }
+                && let Err(e) = s.open_replace()
+            {
+                unsafe { s.show_toast(e) }
             }
             LRESULT(0)
         }
@@ -6275,10 +6274,8 @@ unsafe extern "system" fn window_proc(
                         state.resize_source();
                     }
                     state.settings_surface_animation = None;
-                    if !state.settings_target_open {
-                        if state.settings_open {
-                            state.close_settings_immediately();
-                        }
+                    if !state.settings_target_open && state.settings_open {
+                        state.close_settings_immediately();
                     }
                     state.settings_animation = None;
                     state.settings_tab_animation = None;

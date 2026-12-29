@@ -1,43 +1,6 @@
 //! A local font-family picker. Read DirectWrite names only on first expansion.
 use super::*;
 use air::{fill, rect};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn picker_bounds_and_pointer_rows() {
-        for (w, h) in [(680., 600.), (1100., 820.), (1920., 1080.)] {
-            let panel = settings_panel_rect(w, h);
-            for slot in 3..=5 {
-                let mut f = Picker {
-                    slot: Some(slot),
-                    families: (0..137).map(|n| (n.to_string(), n.to_string())).collect(),
-                    ..Default::default()
-                };
-                let p = f.bounds(panel);
-                assert!(
-                    p.left >= panel.left && p.right <= panel.right && p.bottom < panel.bottom - 56.
-                );
-                f.wheel(-120);
-                assert_eq!(
-                    f.hit(panel, p.left + 20., p.top + 20.),
-                    Some(ControlId::FontRow(3))
-                );
-                f.press_track(panel, f.thumb(p).top + 5.);
-                assert!(f.drag(panel, p.bottom));
-                assert_eq!(f.first, f.limit());
-                f.move_to(0x23);
-                assert_eq!(f.cursor, f.count() - 1);
-                f.move_to(0x24);
-                assert_eq!((f.cursor, f.first), (0, 0));
-                f.close();
-                assert!(f.hit(panel, p.left + 20., p.top + 20.).is_none());
-                assert!(!f.drag(panel, p.top));
-            }
-        }
-    }
-}
 use windows::Win32::Graphics::DirectWrite::IDWriteLocalizedStrings;
 
 const ROW: f32 = 33.;
@@ -435,5 +398,42 @@ impl AppState {
             fill(t, &muted, f.thumb(p), 2.)
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn picker_bounds_and_pointer_rows() {
+        for (w, h) in [(680., 600.), (1100., 820.), (1920., 1080.)] {
+            let panel = settings_panel_rect(w, h);
+            for slot in 3..=5 {
+                let mut f = Picker {
+                    slot: Some(slot),
+                    families: (0..137).map(|n| (n.to_string(), n.to_string())).collect(),
+                    ..Default::default()
+                };
+                let p = f.bounds(panel);
+                assert!(
+                    p.left >= panel.left && p.right <= panel.right && p.bottom < panel.bottom - 56.
+                );
+                f.wheel(-120);
+                assert_eq!(
+                    f.hit(panel, p.left + 20., p.top + 20.),
+                    Some(ControlId::FontRow(3))
+                );
+                f.press_track(panel, f.thumb(p).top + 5.);
+                assert!(f.drag(panel, p.bottom));
+                assert_eq!(f.first, f.limit());
+                f.move_to(0x23);
+                assert_eq!(f.cursor, f.count() - 1);
+                f.move_to(0x24);
+                assert_eq!((f.cursor, f.first), (0, 0));
+                f.close();
+                assert!(f.hit(panel, p.left + 20., p.top + 20.).is_none());
+                assert!(!f.drag(panel, p.top));
+            }
+        }
     }
 }
