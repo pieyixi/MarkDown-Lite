@@ -194,6 +194,35 @@ impl Settings {
     }
 }
 
+/// Session-only history. Never record discarded drafts or serialize these paths.
+#[derive(Default)]
+pub struct ClosedTabs(Vec<(PathBuf, usize)>);
+
+impl ClosedTabs {
+    pub fn remember(&mut self, path: &Path, index: usize) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.forget(path);
+        if self.0.len() == 16 {
+            self.0.remove(0);
+        }
+        self.0.push((path.to_owned(), index));
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.0.retain(|(p, _)| p != path);
+    }
+
+    pub fn available(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    pub fn pop(&mut self) -> Option<(PathBuf, usize)> {
+        self.0.pop()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +301,21 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(!Settings::load(&path).restore_session);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reopen_history_ignores_untitled_files_and_forgets_manual_opens() {
+        let mut tabs = ClosedTabs::default();
+        tabs.remember(Path::new(""), 0);
+        assert!(!tabs.available());
+        for i in 0..20 {
+            tabs.remember(Path::new(&format!("{i}.md")), i);
+        }
+        assert_eq!(tabs.0.len(), 16);
+        tabs.remember(Path::new("16.md"), 3);
+        assert_eq!(tabs.pop(), Some(("16.md".into(), 3)));
+        tabs.forget(Path::new("19.md"));
+        assert_eq!(tabs.pop(), Some(("18.md".into(), 18)));
+        assert!(!tabs.0.iter().any(|(p, _)| p == Path::new("16.md")));
     }
 }

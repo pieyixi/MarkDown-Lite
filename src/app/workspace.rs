@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, RGN_DIFF, SetWind
 use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
 #[derive(Default)]
 pub(super) struct Desk {
+    pub closed: crate::settings::ClosedTabs,
     pub fonts: fonts::Picker,
     pub source: rail::SourceIndex,
     pub match_scroll: usize,
@@ -27,6 +28,7 @@ pub(super) struct Desk {
 enum Action {
     New,
     Open,
+    Reopen,
     Save,
     SaveAs,
     Undo,
@@ -202,6 +204,13 @@ impl AppState {
             vec![
                 Item(New, "新建文件", "Ctrl+N", '\u{e710}', true),
                 Item(Open, "打开文件", "Ctrl+O", '\u{e8e5}', true),
+                Item(
+                    Reopen,
+                    "恢复标签页",
+                    "Ctrl+Shift+T",
+                    '\u{e777}',
+                    self.desk.closed.available(),
+                ),
                 Item(Save, "保存", "Ctrl+S", '\u{e74e}', doc),
                 Item(SaveAs, "另存为", "Ctrl+Shift+S", '\u{e792}', doc),
                 Item(Undo, "撤销", "Ctrl+Z", '\u{e7a7}', can(0xc6)),
@@ -289,6 +298,7 @@ impl AppState {
                     self.open_document(path)
                 }
             }
+            Reopen => self.reopen_tab(),
             Save => post(WM_SAVE_EDIT),
             SaveAs => post(WM_SAVE_AS),
             Find => post(WM_OPEN_SEARCH),
@@ -458,6 +468,22 @@ impl AppState {
             unsafe { invalidate_top_bar(self.hwnd) }
         }
     }
+    pub(super) fn reopen_tab(&mut self) {
+        if self.settings_open || self.remote_prompt.is_some() || self.preview_image.is_some() {
+            return;
+        }
+        let Some((path, index)) = self.desk.closed.pop() else {
+            unsafe { self.show_toast("没有可恢复的标签页") };
+            return;
+        };
+        let old_count = self.documents.len();
+        self.open_document(path);
+        if self.documents.len() > old_count {
+            self.reorder(old_count, index.min(old_count));
+        }
+        unsafe { invalidate(self.hwnd) };
+    }
+
     pub(super) fn reorder(&mut self, from: usize, to: usize) {
         if from == to || from >= self.documents.len() || to >= self.documents.len() {
             return;
@@ -481,7 +507,7 @@ impl AppState {
                 let n = DragQueryFileW(handle, i, None);
                 let mut buf = vec![0; n as usize + 1];
                 if n != 0 && DragQueryFileW(handle, i, Some(&mut buf)) == n {
-                    let path = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+                    let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
                     if path.extension().is_some_and(|e| {
                         matches!(
                             e.to_string_lossy().to_ascii_lowercase().as_str(),

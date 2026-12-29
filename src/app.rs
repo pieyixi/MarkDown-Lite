@@ -2402,6 +2402,7 @@ impl AppState {
                 document.nav.pending = document.anchor();
                 document.install_preview(markdown::parse(&source), self.zoom);
             }
+            self.desk.closed.forget(&target);
             document.path = target;
             document.title = document
                 .path
@@ -2665,6 +2666,7 @@ impl AppState {
             return;
         }
         if let Ok(mut document) = Document::open(path) {
+            self.desk.closed.forget(&document.path);
             document.restore_position(&self.settings);
             let background_path = document.loading.then(|| document.path.clone());
             self.documents.push(document);
@@ -2745,7 +2747,8 @@ impl AppState {
         }
         unsafe { release_document_editor(&mut self.documents[index]) };
         self.documents[index].remember(&mut self.settings);
-        self.documents.remove(index);
+        let closed = self.documents.remove(index);
+        self.desk.closed.remember(&closed.path, index);
         if self.documents.is_empty() {
             self.image_cache.borrow_mut().clear();
             self.math_cache.borrow_mut().clear();
@@ -7470,6 +7473,16 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
                     }
                     if key == 0x7a {
                         SendMessageW(hwnd, WM_KEYDOWN, Some(message.wParam), None);
+                        continue;
+                    }
+                    if key == b'T' as u32
+                        && GetKeyState(VK_CONTROL.0 as i32) < 0
+                        && GetKeyState(VK_SHIFT.0 as i32) < 0
+                        && GetKeyState(0x12) >= 0
+                    {
+                        if message.lParam.0 & (1 << 30) == 0 {
+                            s.reopen_tab();
+                        }
                         continue;
                     }
                     if key == 0x48 && GetKeyState(VK_CONTROL.0 as i32) < 0 {

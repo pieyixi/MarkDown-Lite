@@ -30,3 +30,7 @@ isolated executable copy, verify first paint, switch to the editor, save a
 UTF-8 BOM/CRLF document and return to reading. Set \`MARKDOWN_SMOKE_EXE\`
 to override the default release path. File association updates are disabled
 for this test.
+
+Ctrl+Shift+T reopens a recently closed file in its previous tab position.
+The history keeps up to 16 paths in memory for this session. It never restores
+discarded edits or untitled documents.
