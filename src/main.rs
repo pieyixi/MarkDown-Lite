@@ -10,6 +10,7 @@ mod app;
 mod clipboard;
 #[cfg(windows)]
 mod editor;
+mod edits;
 mod file_text;
 mod json;
 mod links;

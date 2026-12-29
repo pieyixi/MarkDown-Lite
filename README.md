@@ -16,3 +16,7 @@ Run the complete suite with `cargo test --locked` on Windows.
 In reading mode, click a heading link such as \`#getting-started\` or a relative link
 such as \`guide.md#安装\`. Drag across a link to select text. Use Alt+Left to go
 back within a document. Web links offer to copy the address for offline use.
+
+In the editor, Ctrl+B and Ctrl+I toggle Markdown bold and italic markers around
+the selection. Ctrl+K inserts a link and places the caret in the missing field.
+Ctrl+Z undoes one shortcut operation.

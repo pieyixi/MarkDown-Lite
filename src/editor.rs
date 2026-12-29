@@ -73,10 +73,14 @@ struct FindText {
     found: Range,
 }
 
-pub unsafe fn text(hwnd: HWND) -> String {
+pub unsafe fn units(hwnd: HWND) -> Result<Vec<u16>, &'static str> {
     // WM_GETTEXTLENGTH may overestimate Rich Edit's internal CR-only text;
     // over-allocation is safe. GETTEXTEX preserves the native find coordinates.
-    let length = unsafe { SendMessageW(hwnd, 0x000E, None, None) }.0.max(0) as usize;
+    let length = usize::try_from(unsafe { SendMessageW(hwnd, 0x000E, None, None) }.0)
+        .map_err(|_| "无法读取编辑器长度")?;
+    if length >= (u32::MAX / 2) as usize {
+        return Err("文档过大");
+    }
     let mut buffer = vec![0_u16; length + 1];
     let options = GetText {
         bytes: (buffer.len() * 2) as u32,
@@ -93,9 +97,67 @@ pub unsafe fn text(hwnd: HWND) -> String {
             Some(LPARAM(buffer.as_mut_ptr() as isize)),
         )
     }
-    .0
-    .max(0) as usize;
-    String::from_utf16_lossy(&buffer[..count.min(length)])
+    .0;
+    if count < 0 || count as usize > length || (count == 0 && length > 0) {
+        return Err("无法完整读取编辑器内容");
+    }
+    buffer.truncate(count as usize);
+    Ok(buffer)
+}
+
+pub unsafe fn text(hwnd: HWND) -> Result<String, &'static str> {
+    let buffer = unsafe { units(hwnd)? };
+    String::from_utf16(&buffer).map_err(|_| "编辑器中有不完整的字符，请完成输入后重试")
+}
+
+pub unsafe fn format_selection(
+    hwnd: HWND,
+    style: crate::edits::Format,
+) -> Result<bool, &'static str> {
+    let mut selected = Range::default();
+    unsafe {
+        SendMessageW(
+            hwnd,
+            0x400 + 52,
+            None,
+            Some(LPARAM(&mut selected as *mut _ as isize)),
+        )
+    };
+    let content = unsafe { units(hwnd)? };
+    let start = selected.start as usize;
+    let end = (selected.end as usize).min(content.len());
+    let Some(mut edit) = crate::edits::format(&content, start..end, style) else {
+        return Ok(false);
+    };
+    if content.len() - edit.replace.len() + edit.text.len() > i32::MAX as usize {
+        return Err("文档过大");
+    }
+    edit.text.push(0);
+    unsafe {
+        SendMessageW(hwnd, STOP_GROUP_TYPING, None, None);
+        select(
+            hwnd,
+            Range {
+                start: edit.replace.start as i32,
+                end: edit.replace.end as i32,
+            },
+        );
+        SendMessageW(
+            hwnd,
+            0xc2,
+            Some(WPARAM(1)),
+            Some(LPARAM(edit.text.as_ptr() as isize)),
+        );
+        SendMessageW(hwnd, STOP_GROUP_TYPING, None, None);
+        select(
+            hwnd,
+            Range {
+                start: edit.select.start as i32,
+                end: edit.select.end as i32,
+            },
+        );
+    }
+    Ok(true)
 }
 
 pub unsafe fn find_all(hwnd: HWND, query: &str) -> Vec<Range> {
@@ -237,7 +299,7 @@ mod tests {
                 .chain(Some(0))
                 .collect();
             SetWindowTextW(window, PCWSTR(display.as_ptr())).unwrap();
-            assert_eq!(crate::file_text::normalize(&text(window)), source);
+            assert_eq!(crate::file_text::normalize(&text(window).unwrap()), source);
             SendMessageW(window, 0x00B1, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
             SendMessageW(window, STOP_GROUP_TYPING, None, None);
             SendMessageW(
@@ -247,11 +309,19 @@ mod tests {
                 Some(LPARAM(w!(" ONE").as_ptr() as isize)),
             );
             assert_eq!(
-                crate::file_text::normalize(&text(window)),
+                crate::file_text::normalize(&text(window).unwrap()),
                 format!("{source} ONE")
             );
             SendMessageW(window, 0x00C7, None, None);
-            assert_eq!(crate::file_text::normalize(&text(window)), source);
+            assert_eq!(crate::file_text::normalize(&text(window).unwrap()), source);
+            select(window, Range { start: 2, end: 7 });
+            assert!(format_selection(window, crate::edits::Format::Bold).unwrap());
+            assert_eq!(
+                crate::file_text::normalize(&text(window).unwrap()),
+                source.replacen("Alpha", "**Alpha**", 1)
+            );
+            SendMessageW(window, 0x00C7, None, None);
+            assert_eq!(crate::file_text::normalize(&text(window).unwrap()), source);
             DestroyWindow(window).unwrap();
         }
     }

@@ -115,7 +115,13 @@ impl AppState {
         // the original text, including every CR and supplementary character.
         let mut out = Vec::new();
         if all {
-            let src: Vec<_> = unsafe { editor::text(hwnd) }.encode_utf16().collect();
+            let src = match unsafe { editor::units(hwnd) } {
+                Ok(units) => units,
+                Err(error) => {
+                    unsafe { self.show_toast(error) };
+                    return;
+                }
+            };
             let mut prev = start as usize;
             let size = (end - start) as usize + count.saturating_mul(len);
             if size > 64 * 1024 * 1024 || end as usize > src.len() {

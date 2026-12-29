@@ -2200,7 +2200,8 @@ impl AppState {
         let result = unsafe { SetWindowTextW(self.edit_control, PCWSTR(encoded.as_ptr())) };
         self.loading_edit_text = false;
         if result.is_err()
-            || file_text::normalize(&unsafe { editor::text(self.edit_control) }) != source
+            || !unsafe { editor::text(self.edit_control) }
+                .is_ok_and(|s| file_text::normalize(&s) == source)
         {
             unsafe { release_document_editor(&mut self.documents[self.active]) };
             self.edit_control = HWND::default();
@@ -2221,7 +2222,7 @@ impl AppState {
         if !self.editing || self.edit_control.is_invalid() {
             return Ok(());
         }
-        unsafe { self.refresh_editor_state() };
+        unsafe { self.refresh_editor_state()? };
         self.documents[self.active].refresh_preview(self.zoom);
         if self.desk.source.pending {
             self.update_source();
@@ -2231,17 +2232,18 @@ impl AppState {
         Ok(())
     }
 
-    unsafe fn refresh_editor_state(&mut self) {
+    unsafe fn refresh_editor_state(&mut self) -> std::result::Result<(), String> {
         if !self.editing || self.edit_control.is_invalid() {
-            return;
+            return Ok(());
         }
-        let source = file_text::normalize(&unsafe { editor::text(self.edit_control) });
+        let source = file_text::normalize(&unsafe { editor::text(self.edit_control)? });
         if let Some(document) = self.documents.get_mut(self.active)
             && document.update_draft(source)
         {
             self.desk.source.pending = true;
             self.search.source.clear();
         }
+        Ok(())
     }
 
     unsafe fn toggle_edit_mode(&mut self) -> std::result::Result<(), String> {
@@ -2295,7 +2297,7 @@ impl AppState {
         }
         if self.editing && index == self.active {
             // Ctrl+S needs current text, not a new preview, outline or search.
-            unsafe { self.refresh_editor_state() };
+            unsafe { self.refresh_editor_state()? };
         }
         let Some(document) = self.documents.get(index) else {
             return Ok(true);
@@ -6095,7 +6097,11 @@ unsafe extern "system" fn window_proc(
         WM_EDITOR_CHANGED => {
             if let Some(state) = unsafe { state_mut(hwnd) } {
                 state.editor_refresh_pending = false;
-                unsafe { state.refresh_editor_state() };
+                if let Err(error) = unsafe { state.refresh_editor_state() } {
+                    state.desk.pending_match = None;
+                    unsafe { state.show_toast(&error) };
+                    return LRESULT(0);
+                }
                 if state.editing && state.desk.source.pending {
                     unsafe {
                         SetTimer(Some(hwnd), rail::SOURCE_TIMER, 180, None);
@@ -7616,6 +7622,26 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
                 if (ctrl && key == 0x56) || (key == 0x2D && GetKeyState(VK_SHIFT.0 as i32) < 0) {
                     // EM_PASTESPECIAL: only CF_UNICODETEXT, never paste HTML/RTF or objects.
                     SendMessageW(message.hwnd, 0x400 + 64, Some(WPARAM(13)), None);
+                    continue;
+                }
+                if ctrl
+                    && GetKeyState(VK_SHIFT.0 as i32) >= 0
+                    && let Some(style) = match key {
+                        0x42 => Some(crate::edits::Format::Bold),
+                        0x49 => Some(crate::edits::Format::Italic),
+                        0x4b => Some(crate::edits::Format::Link),
+                        _ => None,
+                    }
+                {
+                    match editor::format_selection(message.hwnd, style) {
+                        Ok(true) if !state.editor_refresh_pending => {
+                            state.editor_refresh_pending =
+                                PostMessageW(Some(hwnd), WM_EDITOR_CHANGED, WPARAM(0), LPARAM(0))
+                                    .is_ok();
+                        }
+                        Err(error) => state.show_toast(error),
+                        _ => {}
+                    }
                     continue;
                 }
                 if ctrl
