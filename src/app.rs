@@ -7665,22 +7665,43 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
                     SendMessageW(message.hwnd, 0x400 + 64, Some(WPARAM(13)), None);
                     continue;
                 }
-                if ctrl
+                let plain_enter = key == 13
                     && GetKeyState(VK_SHIFT.0 as i32) >= 0
-                    && let Some(style) = match key {
+                    && GetKeyState(VK_CONTROL.0 as i32) >= 0
+                    && GetKeyState(0x12) >= 0;
+                let operation = if plain_enter {
+                    let draft = if state.editor_refresh_pending {
+                        None
+                    } else {
+                        state
+                            .documents
+                            .get(state.active)
+                            .and_then(|d| d.draft.as_deref())
+                    };
+                    Some(editor::continue_list(message.hwnd, draft))
+                } else if ctrl && GetKeyState(VK_SHIFT.0 as i32) >= 0 {
+                    match key {
                         0x42 => Some(crate::edits::Format::Bold),
                         0x49 => Some(crate::edits::Format::Italic),
                         0x4b => Some(crate::edits::Format::Link),
                         _ => None,
                     }
-                {
-                    match editor::format_selection(message.hwnd, style) {
+                    .map(|style| editor::format_selection(message.hwnd, style))
+                } else {
+                    None
+                };
+                if let Some(operation) = operation {
+                    match operation {
                         Ok(true) if !state.editor_refresh_pending => {
                             state.editor_refresh_pending =
                                 PostMessageW(Some(hwnd), WM_EDITOR_CHANGED, WPARAM(0), LPARAM(0))
                                     .is_ok();
                         }
                         Err(error) => state.show_toast(error),
+                        Ok(false) if plain_enter => {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
                         _ => {}
                     }
                     continue;

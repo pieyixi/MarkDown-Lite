@@ -154,6 +154,85 @@ pub fn replacement(
     })
 }
 
+/// Continue an actual Markdown list only at the end of its source line.
+/// Rich Edit coordinates use a single CR per newline.
+pub fn list_enter(source: &str, caret: usize) -> Option<Edit> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let mut units = 0;
+    let mut line_start = 0;
+    let mut end = source.len();
+    for (i, c) in source.char_indices() {
+        if units == caret {
+            if c != '\n' {
+                return None;
+            }
+            end = i;
+            break;
+        }
+        units += c.len_utf16();
+        if c == '\n' {
+            line_start = i + 1;
+        }
+    }
+    if units != caret {
+        return None;
+    }
+    let line = &source[line_start..end];
+    let item = line.trim_start_matches([' ', '\t', '>']);
+    let prefix = &line[..line.len() - item.len()];
+    let digits = item.bytes().take_while(u8::is_ascii_digit).count();
+    let delimiter = *item.as_bytes().get(digits)?;
+    let marker = match (digits, delimiter) {
+        (0, b'-' | b'+' | b'*') => item[..1].to_owned(),
+        (1..=9, b'.' | b')') => {
+            let n = item[..digits].parse::<u32>().ok()?.checked_add(1)?;
+            if n > 999_999_999 {
+                return None;
+            }
+            format!("{n:0digits$}{}", delimiter as char)
+        }
+        _ => return None,
+    };
+    let tail = &item[digits + 1..];
+    if !tail.starts_with([' ', '\t']) {
+        return None;
+    }
+    let body = tail.trim_start_matches([' ', '\t']);
+    let gap = &tail[..tail.len() - body.len()];
+    let task = matches!(
+        body.as_bytes(),
+        [b'[', b'x' | b'X' | b' ', b']', b' ' | b'\t', ..]
+    );
+    let content = if task { &body[3..] } else { body };
+    let marker_at = line_start + prefix.len();
+    // The parser knows whether a plausible marker is inside code or a rule.
+    if !Parser::new_ext(source, Options::ENABLE_TASKLISTS | Options::ENABLE_MATH)
+        .into_offset_iter()
+        .take_while(|(_, r)| r.start <= end)
+        .any(|(e, r)| matches!(e, Event::Start(Tag::Item)) && r.start == marker_at)
+    {
+        return None;
+    }
+    if content.trim().is_empty() {
+        let start = caret - item.encode_utf16().count();
+        return Some(Edit {
+            replace: start..caret,
+            text: Vec::new(),
+            select: start..start,
+        });
+    }
+    let checked = if task { "[ ] " } else { "" };
+    let text: Vec<_> = format!("\r{prefix}{marker}{gap}{checked}")
+        .encode_utf16()
+        .collect();
+    let next = caret + text.len();
+    Some(Edit {
+        replace: caret..caret,
+        text,
+        select: next..next,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +290,49 @@ mod tests {
         assert!(replacement(&text, &text, [0..3, 2..4].into_iter(), &[]).is_err());
         assert!(replacement(&text, &text, std::iter::empty(), &[]).is_err());
         assert!(replacement(&[65], &[66], std::iter::once(0..1), &[]).is_err());
+    }
+
+    fn enter(source: &str) -> Option<String> {
+        let mut units: Vec<_> = source.replace('\n', "\r").encode_utf16().collect();
+        let change = list_enter(source, units.len())?;
+        units.splice(change.replace, change.text);
+        assert_eq!(change.select, units.len()..units.len());
+        Some(String::from_utf16(&units).unwrap().replace('\r', "\n"))
+    }
+
+    #[test]
+    fn continues_markdown_lists_with_checked_items_reset() {
+        for (source, expected) in [
+            ("- 甲😀", "- 甲😀\n- "),
+            ("+ [X] 完成", "+ [X] 完成\n+ [ ] "),
+            ("- [ ] 未完成", "- [ ] 未完成\n- [ ] "),
+            ("009. 标题", "009. 标题\n010. "),
+            ("9) 标题", "9) 标题\n10) "),
+            ("> - 清单", "> - 清单\n> - "),
+            ("- 上级\n  * 下级", "- 上级\n  * 下级\n  * "),
+            ("- 完成\n- ", "- 完成\n"),
+            ("> - [ ] ", "> "),
+        ] {
+            assert_eq!(enter(source).as_deref(), Some(expected), "{source}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_midline_and_code_keep_native_enter() {
+        for source in [
+            "普通文本",
+            "-x",
+            "---",
+            "* * *",
+            "~~~md\n- 例子",
+            "    - 代码",
+            "999999999. 末尾",
+        ] {
+            assert_eq!(enter(source), None, "{source}");
+        }
+        assert!(list_enter("- 内容", 3).is_none());
+        let edit = list_enter("- 内容\n尾部", 4).unwrap();
+        assert_eq!(edit.replace, 4..4);
+        assert_eq!(edit.text, "\r- ".encode_utf16().collect::<Vec<_>>());
     }
 }

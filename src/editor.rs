@@ -130,10 +130,55 @@ pub unsafe fn format_selection(
     let content = unsafe { units(hwnd)? };
     let start = selected.start as usize;
     let end = (selected.end as usize).min(content.len());
-    let Some(mut edit) = crate::edits::format(&content, start..end, style) else {
+    let Some(edit) = crate::edits::format(&content, start..end, style) else {
         return Ok(false);
     };
-    if content.len() - edit.replace.len() + edit.text.len() > i32::MAX as usize {
+    unsafe { apply_edit(hwnd, content.len(), edit) }
+}
+
+pub unsafe fn continue_list(hwnd: HWND, draft: Option<&str>) -> Result<bool, &'static str> {
+    use windows::Win32::UI::Input::Ime::{
+        GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    };
+    let ime = unsafe { ImmGetContext(hwnd) };
+    if !ime.is_invalid() {
+        let composing = unsafe { ImmGetCompositionStringW(ime, GCS_COMPSTR, None, 0) };
+        let _ = unsafe { ImmReleaseContext(hwnd, ime) };
+        if composing > 0 {
+            return Ok(false);
+        }
+    }
+    let r = unsafe { selection(hwnd) };
+    if r.start != r.end || r.start < 0 {
+        return Ok(false);
+    }
+    let current;
+    let source = if let Some(text) = draft {
+        text
+    } else {
+        current = crate::file_text::normalize(&unsafe { text(hwnd)? });
+        &current
+    };
+    let Some(edit) = crate::edits::list_enter(source, r.start as usize) else {
+        return Ok(false);
+    };
+    // When removing an empty marker, verify the native selection still
+    // addresses the same source that was used to plan the deletion.
+    if !edit.replace.is_empty()
+        && draft.is_some()
+        && crate::file_text::normalize(&unsafe { text(hwnd)? }) != source
+    {
+        return Ok(false);
+    }
+    unsafe { apply_edit(hwnd, source.encode_utf16().count(), edit) }
+}
+
+unsafe fn apply_edit(
+    hwnd: HWND,
+    content_len: usize,
+    mut edit: crate::edits::Edit,
+) -> Result<bool, &'static str> {
+    if content_len - edit.replace.len() + edit.text.len() > i32::MAX as usize {
         return Err("文档过大");
     }
     edit.text.push(0);
@@ -303,6 +348,13 @@ mod tests {
             );
             SendMessageW(window, 0x00C7, None, None);
             assert_eq!(crate::file_text::normalize(&text(window).unwrap()), source);
+            let list = w!("- [x] 已完成");
+            SetWindowTextW(window, list).unwrap();
+            select(window, Range { start: 9, end: 9 });
+            assert!(continue_list(window, Some("- [x] 已完成")).unwrap());
+            assert_eq!(text(window).unwrap(), "- [x] 已完成\r- [ ] ");
+            SendMessageW(window, 0xc7, None, None);
+            assert_eq!(text(window).unwrap(), "- [x] 已完成");
             DestroyWindow(window).unwrap();
         }
     }
