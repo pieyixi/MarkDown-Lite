@@ -86,7 +86,8 @@ use windows_numerics::Vector2;
 
 use crate::clipboard;
 use crate::markdown::{self, Block, BlockKind, CellAlignment, InlineStyleKind};
-use crate::{editor, file_text, search};
+use crate::progressive::Load;
+use crate::{editor, file_text, progressive, search};
 mod air;
 mod chrome;
 mod rail;
@@ -437,8 +438,7 @@ struct Document {
     scroll: f32,
     modified: Option<SystemTime>,
     external_changed: bool,
-    loading: bool,
-    load_id: u64,
+    load: Load,
     pending_end: bool,
     code_scroll: HashMap<usize, f32>,
     content_height: f32,
@@ -474,22 +474,23 @@ impl Document {
         true
     }
 
-    fn install_preview(&mut self, blocks: Vec<Block>, zoom: f32) {
-        self.loading = false;
+    fn install_preview(&mut self, preview: PreparedPreview, zoom: f32) {
+        self.load = Load::Complete;
         self.preview_stale = false;
         self.code_scroll.clear();
         self.positions = Default::default();
-        self.toc = toc_from_blocks(&blocks);
-        (self.plain_text, self.plain_offsets) = build_plain_document(&blocks);
-        self.content_height = estimate_document_height(&blocks) * zoom;
-        self.blocks = blocks;
+        self.toc = preview.toc;
+        self.plain_text = preview.plain_text;
+        self.plain_offsets = preview.plain_offsets;
+        self.content_height = preview.content_height * zoom;
+        self.blocks = preview.blocks;
     }
 
     fn refresh_preview(&mut self, zoom: f32) {
         if self.preview_stale
             && let Some(source) = &self.draft
         {
-            self.install_preview(markdown::parse(source), zoom);
+            self.install_preview(PreparedPreview::parse(source), zoom);
         }
     }
 
@@ -504,8 +505,7 @@ impl Document {
             scroll: 0.0,
             modified: None,
             external_changed: false,
-            loading: false,
-            load_id: 0,
+            load: Load::Complete,
             pending_end: false,
             code_scroll: HashMap::new(),
             content_height: 0.0,
@@ -545,16 +545,19 @@ impl Document {
             .as_deref()
             .map(std::borrow::Cow::Borrowed)
             .unwrap_or_else(|| file_text::preview(&bytes, loading));
-        let blocks = markdown::parse(&source);
-        let toc = toc_from_blocks(&blocks);
-        let content_height = estimate_document_height(&blocks);
+        let PreparedPreview {
+            blocks,
+            toc,
+            content_height,
+            plain_text,
+            plain_offsets,
+        } = PreparedPreview::parse(&source);
         let title = path
             .file_name()
             .unwrap_or_else(|| OsStr::new("README.md"))
             .to_string_lossy()
             .into_owned();
         let modified = metadata.modified().ok();
-        let (plain_text, plain_offsets) = build_plain_document(&blocks);
         Ok(Self {
             nav: Default::default(),
             path,
@@ -565,8 +568,11 @@ impl Document {
             scroll: 0.0,
             modified,
             external_changed: false,
-            loading,
-            load_id: 0,
+            load: if loading {
+                Load::Waiting
+            } else {
+                Load::Complete
+            },
             pending_end: false,
             code_scroll: HashMap::new(),
             content_height,
@@ -674,11 +680,32 @@ fn estimate_document_height(blocks: &[Block]) -> f32 {
     height
 }
 
+// Only portable data crosses the thread boundary. DirectWrite layout and
+// native controls remain on the UI thread.
+struct PreparedPreview {
+    blocks: Vec<Block>,
+    toc: Outline,
+    content_height: f32,
+    plain_text: String,
+    plain_offsets: Vec<u32>,
+}
+impl PreparedPreview {
+    fn parse(source: &str) -> Self {
+        let blocks = markdown::parse(source);
+        let (plain_text, plain_offsets) = build_plain_document(&blocks);
+        Self {
+            toc: toc_from_blocks(&blocks),
+            content_height: estimate_document_height(&blocks),
+            blocks,
+            plain_text,
+            plain_offsets,
+        }
+    }
+}
+
 struct LoadedDocument {
     id: u64,
-    path: PathBuf,
-    blocks: Option<Vec<Block>>,
-    modified: Option<SystemTime>,
+    preview: Option<PreparedPreview>,
 }
 
 struct RemoteDownload {
@@ -1231,11 +1258,6 @@ impl AppState {
         let perf_parse = started.elapsed().as_millis();
         let (load_tx, load_rx) = mpsc::channel();
         let (remote_tx, remote_rx) = mpsc::channel();
-        let loading_paths: Vec<PathBuf> = documents
-            .iter()
-            .filter(|document| document.loading)
-            .map(|document| document.path.clone())
-            .collect();
         let mut state = Self {
             desk: Default::default(),
             hwnd: HWND::default(),
@@ -1309,9 +1331,7 @@ impl AppState {
             scrollbar_drag_offset: None,
             toc_scrollbar_drag_offset: None,
         };
-        for path in loading_paths {
-            state.queue_background_load(path);
-        }
+        state.start_background_loads();
         Ok(state)
     }
 
@@ -1477,9 +1497,9 @@ impl AppState {
             .ok_or_else(|| "没有可编辑的文档".to_string())?;
         let bytes = fs::read(&document.path).map_err(|error| error.to_string())?;
         let source = file_text::decode(&bytes)?;
-        if document.loading {
+        if document.load != Load::Complete {
             document.nav.pending = document.anchor();
-            document.install_preview(markdown::parse(&source), self.zoom);
+            document.install_preview(PreparedPreview::parse(&source), self.zoom);
         } else {
             // The disk read may differ from the initial preview. Reconcile once
             // on leaving the first edit session, even if no keys were pressed.
@@ -2437,7 +2457,7 @@ impl AppState {
             if from_disk {
                 // A background load still refers to the old path after Save As.
                 document.nav.pending = document.anchor();
-                document.install_preview(markdown::parse(&source), self.zoom);
+                document.install_preview(PreparedPreview::parse(&source), self.zoom);
             }
             self.desk.closed.forget(&target);
             document.path = target;
@@ -2483,19 +2503,38 @@ impl AppState {
         Ok(true)
     }
 
-    fn queue_background_load(&mut self, path: PathBuf) {
-        // 启动时窗口尚未创建，由 run 安装首次定时器。之后每次排队都要重新唤醒轮询。
+    fn start_background_loads(&mut self) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(doc) = self
-            .documents
-            .iter_mut()
-            .find(|d| d.path == path && d.loading && d.load_id == 0)
-        else {
-            return;
-        };
-        doc.load_id = id;
-        if !self.hwnd.is_invalid() {
+        let was_idle = self.loading_count == 0;
+        while let Some(index) =
+            progressive::next(&self.documents, self.active, self.loading_count, |d| {
+                d.load == Load::Waiting
+            })
+        {
+            let doc = &mut self.documents[index];
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            doc.load = Load::Running(id);
+            let sender = self.load_tx.clone();
+            let path = doc.path.clone();
+            let modified = doc.modified;
+            let worker = thread::Builder::new().spawn(move || {
+                let preview = progressive::read(&path, modified).ok().map(|bytes| {
+                    let source = file_text::preview(&bytes, false);
+                    PreparedPreview::parse(&source)
+                });
+                let _ = sender.send(LoadedDocument { id, preview });
+            });
+            if worker.is_ok() {
+                self.loading_count += 1;
+            } else {
+                doc.load = Load::Failed;
+                doc.external_changed = true;
+                doc.nav.fragment = None;
+                doc.pending_end = false;
+            }
+        }
+        // Startup installs the first timer after creating the window.
+        if was_idle && self.loading_count != 0 && !self.hwnd.is_invalid() {
             unsafe {
                 SetTimer(
                     Some(self.hwnd),
@@ -2505,23 +2544,6 @@ impl AppState {
                 );
             }
         }
-        self.loading_count += 1;
-        let sender = self.load_tx.clone();
-        thread::spawn(move || {
-            let blocks = fs::read(&path).ok().map(|bytes| {
-                let source = file_text::preview(&bytes, false);
-                markdown::parse(&source)
-            });
-            let modified = fs::metadata(&path)
-                .and_then(|metadata| metadata.modified())
-                .ok();
-            let _ = sender.send(LoadedDocument {
-                id,
-                path,
-                blocks,
-                modified,
-            });
-        });
     }
 
     fn load_image(&self, target: &ID2D1DCRenderTarget, path: &Path) -> Option<ImageAsset> {
@@ -2657,40 +2679,60 @@ impl AppState {
     }
 
     fn finish_background_loads(&mut self) -> bool {
-        let mut changed = false;
+        let mut active_changed = false;
+        let mut repaint = false;
         while let Ok(message) = self.load_rx.try_recv() {
             self.loading_count = self.loading_count.saturating_sub(1);
-            if let Some(document) = self.documents.iter_mut().find(|document| {
-                document.load_id == message.id && document.path == message.path && document.loading
-            }) {
-                if let Some(blocks) = message.blocks {
-                    if document.nav.pending.is_none() && !document.pending_end {
-                        document.nav.pending = document.anchor();
-                    }
-                    document.install_preview(blocks, self.zoom);
-                    document.modified = message.modified;
-                    document.external_changed = false;
-                    if let Some(fragment) = document.nav.fragment.take()
-                        && !document.seek_fragment(fragment)
-                        && self.documents[self.active].load_id == message.id
-                    {
-                        unsafe { self.show_toast("未找到链接指向的标题") };
-                    }
-                    changed = true;
-                } else {
-                    document.loading = false;
-                    document.nav.fragment = None;
-                    document.pending_end = false;
+            let Some((index, document)) = self
+                .documents
+                .iter_mut()
+                .enumerate()
+                .find(|(_, d)| d.load == Load::Running(message.id))
+            else {
+                continue;
+            };
+            let active = index == self.active;
+            repaint |= active;
+            if let Some(preview) = message.preview {
+                if document.nav.pending.is_none() && !document.pending_end {
+                    document.nav.pending = document.anchor();
+                }
+                document.install_preview(preview, self.zoom);
+                // A change detected while parsing must stay visible until the
+                // user chooses to ignore or reload it.
+                if let Some(fragment) = document.nav.fragment.take()
+                    && !document.seek_fragment(fragment)
+                    && active
+                {
+                    unsafe { self.show_toast("未找到链接指向的标题") };
+                }
+                active_changed |= active;
+            } else {
+                document.load = Load::Failed;
+                document.nav.fragment = None;
+                document.pending_end = false;
+                document.external_changed = true;
+                if active {
                     unsafe {
-                        self.show_toast("全文加载失败，请重新打开");
+                        self.show_toast("全文加载失败，已保留预览，请重新加载");
                     }
                 }
             }
         }
-        if changed {
+        self.start_background_loads();
+        if active_changed {
+            let current = self.search.matches.get(self.search.current).copied();
             self.update_search();
+            if let Some(hit) = current
+                && let Ok(index) = self
+                    .search
+                    .matches
+                    .binary_search_by_key(&(hit.block, hit.start), |h| (h.block, h.start))
+            {
+                self.search.current = index;
+            }
         }
-        changed
+        repaint
     }
 
     fn open_document(&mut self, path: PathBuf) {
@@ -2705,12 +2747,9 @@ impl AppState {
         if let Ok(mut document) = Document::open(path) {
             self.desk.closed.forget(&document.path);
             document.restore_position(&self.settings);
-            let background_path = document.loading.then(|| document.path.clone());
             self.documents.push(document);
             self.activate_document(self.documents.len() - 1);
-            if let Some(path) = background_path {
-                self.queue_background_load(path);
-            }
+            self.start_background_loads();
         } else {
             unsafe { self.show_toast("无法打开文件") }
         }
@@ -2867,7 +2906,6 @@ impl AppState {
         let mut replacement = Document::read(&path, self.editing || dirty)
             .map_err(|error| format!("重载失败，已保留当前内容。{error}"))?;
         replacement.scroll = self.documents[self.active].scroll;
-        let background_path = replacement.loading.then_some(path);
         let mut old = std::mem::replace(&mut self.documents[self.active], replacement);
         if self.editing
             && let Err(error) = unsafe { self.load_active_into_editor() }
@@ -2890,9 +2928,7 @@ impl AppState {
         } else {
             self.edit_control = HWND::default();
         }
-        if let Some(path) = background_path {
-            self.queue_background_load(path);
-        }
+        self.start_background_loads();
         self.update_search();
         Ok(())
     }
@@ -3821,7 +3857,9 @@ impl AppState {
             }
             if !self.editing {
                 self.reflow_anchor(self.column(width).1)?;
-                if self.documents[self.active].pending_end && !self.documents[self.active].loading {
+                if self.documents[self.active].pending_end
+                    && !self.documents[self.active].load.pending()
+                {
                     let doc = &self.documents[self.active];
                     let end = self.scroll_offset_for_block(doc.blocks.len(), width)?;
                     self.documents[self.active].scroll = end + self.top() + 97. + BANNER_HEIGHT;
@@ -4114,7 +4152,11 @@ impl AppState {
                 target,
                 &self.formats.ui,
                 text,
-                "此文件已在其他程序中修改",
+                if self.documents[self.active].load == Load::Failed {
+                    "全文加载失败，仅显示部分内容"
+                } else {
+                    "磁盘文件已更改或删除"
+                },
                 self.side_width(width) + 12.,
                 self.top() + 11.0,
                 (width - self.side_width(width) - 234.).max(1.),
@@ -7166,7 +7208,7 @@ unsafe extern "system" fn window_proc(
                     };
                     let page = (height - TOP_BAR).max(80.0) * 0.85;
                     if let Some(document) = state.active_document_mut() {
-                        document.pending_end = key == 0x23 && document.loading;
+                        document.pending_end = key == 0x23 && document.load.pending();
                         document.scroll = match key {
                             0x24 => 0.0,
                             0x23 => max_scroll,

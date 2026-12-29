@@ -51,7 +51,7 @@ impl Document {
             fraction: ((self.scroll - start) / (p.ends[block] - start).max(1.)).clamp(0., 1.),
             at_end: p.last_max > 0.
                 && (self.scroll - p.last_max).abs() < 0.5
-                && !self.loading
+                && !self.load.pending()
                 && p.ends.len() == self.blocks.len(),
         })
     }
@@ -111,7 +111,7 @@ impl AppState {
         let Some(a) = d.nav.pending else {
             return Ok(());
         };
-        if d.blocks.is_empty() || d.loading && (a.block >= d.blocks.len() || a.at_end) {
+        if d.blocks.is_empty() || d.load.pending() && (a.block >= d.blocks.len() || a.at_end) {
             return Ok(());
         }
         let index = a.block.min(d.blocks.len() - 1);
@@ -217,7 +217,7 @@ impl AppState {
 
 impl Document {
     pub(super) fn seek_fragment(&mut self, fragment: String) -> bool {
-        if self.loading {
+        if self.load.pending() {
             self.nav.fragment = Some(fragment);
             return true;
         }

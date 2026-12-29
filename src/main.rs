@@ -19,6 +19,7 @@ mod markdown;
 mod math;
 #[cfg(windows)]
 mod math_vector;
+mod progressive;
 mod search;
 mod settings;
 mod storage;
