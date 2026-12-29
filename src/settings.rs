@@ -182,7 +182,7 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        fs::write(path, bytes)
+        crate::storage::stage(path, &bytes, |temporary| fs::rename(temporary, path))
     }
 
     pub fn position_for(&self, path: &Path) -> f32 {
@@ -252,5 +252,25 @@ mod tests {
         let (missing, selected) = s.open_tabs(Vec::new(), |_| None::<PathBuf>);
         assert!(missing.is_empty());
         assert_eq!(selected, 0);
+    }
+
+    #[test]
+    fn settings_replace_round_trips_unicode_and_handles_corruption() {
+        let path =
+            std::env::temp_dir().join(format!("markdown-session-{}.json", std::process::id()));
+        let mut s = Settings {
+            restore_session: true,
+            tabs: vec!["中文😀.md".into()],
+            ..Default::default()
+        };
+        s.save(&path).unwrap();
+        s.dark = true;
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        assert!(loaded.dark && loaded.restore_session);
+        assert_eq!(loaded.tabs, s.tabs);
+        fs::write(&path, b"{").unwrap();
+        assert!(!Settings::load(&path).restore_session);
+        fs::remove_file(path).unwrap();
     }
 }

@@ -1,7 +1,6 @@
 //! Lazy, plain-text Windows Rich Edit sessions. A session belongs to one tab,
 //! so hiding it never destroys its selection, scroll position or undo queue.
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -207,39 +206,18 @@ pub unsafe fn select(hwnd: HWND, range: Range) {
     }
 }
 
-pub fn disk_matches(path: &Path, baseline: &[u8]) -> bool {
-    fs::read(path).is_ok_and(|bytes| bytes == baseline)
-}
-
 /// A unique sibling is written and flushed before the atomic Windows replace.
 /// `expected` also detects another writer while the temporary file is prepared.
 pub fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
-    path.file_name().ok_or("无效的文件名")?;
-    let temporary = path.with_file_name(format!(
-        ".MarkDown-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos()
-    ));
-    // Only clean up a temporary file we actually created.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|e| e.to_string())?;
-    let result = (|| {
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        drop(file);
+    crate::storage::stage(path, bytes, |temporary| {
         if let Some(baseline) = expected {
-            if !disk_matches(path, baseline) {
-                return Err("文件在保存过程中被其他程序修改，请重新保存或另存为".into());
+            if !crate::storage::disk_matches(path, baseline) {
+                return Err(io::Error::other(
+                    "文件在保存过程中被其他程序修改，请重新保存或另存为",
+                ));
             }
-        } else if path.exists() {
-            return Err("目标文件已出现，请重新确认另存为".into());
+        } else if path.try_exists()? {
+            return Err(io::Error::other("目标文件已出现，请重新确认另存为"));
         }
         let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let temp: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -261,12 +239,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Resul
                 )
             }
         }
-        .map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+        .map_err(|e| io::Error::other(e.to_string()))
+    })
+    .map_err(|e| e.to_string())
 }
 
 const _: () = assert!(size_of::<Range>() == 8);
@@ -274,6 +249,7 @@ const _: () = assert!(size_of::<Range>() == 8);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn native_text_round_trip_and_undo() {
         use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};

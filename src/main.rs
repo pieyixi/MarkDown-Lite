@@ -20,6 +20,7 @@ mod math;
 mod math_vector;
 mod search;
 mod settings;
+mod storage;
 
 #[cfg(windows)]
 use std::path::PathBuf;

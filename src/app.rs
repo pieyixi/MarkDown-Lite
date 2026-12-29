@@ -2354,12 +2354,14 @@ impl AppState {
             (file_text::decode(&bytes)?, bytes)
         };
         let mut target = document.path.clone();
-        let mut expected = document.disk_baseline.clone();
-        if !save_as
-            && !expected
-                .as_deref()
-                .is_some_and(|baseline| editor::disk_matches(&target, baseline))
-        {
+        // Capture the version we are asking to overwrite before showing the
+        // dialog. A subsequent change while it is open must fail the final check.
+        let mut expected = if save_as {
+            None
+        } else {
+            fs::read(&target).ok()
+        };
+        if !save_as && (expected.is_none() || expected != document.disk_baseline) {
             let choice = unsafe {
                 MessageBoxW(
                     Some(self.hwnd),
@@ -2374,7 +2376,6 @@ impl AppState {
                 return Ok(false);
             }
             save_as = choice == IDNO;
-            expected = fs::read(&target).ok();
         }
         if save_as {
             let Some(path) = (unsafe { save_dialog(self.hwnd, &target) }) else {
@@ -3452,7 +3453,9 @@ impl AppState {
         }
         self.settings
             .remember_tabs(self.documents.iter().map(|d| d.path.as_path()), self.active);
-        let _ = self.settings.save(&self.settings_path);
+        if self.settings.save(&self.settings_path).is_err() {
+            unsafe { self.show_toast("无法写入设置，请检查程序目录权限") };
+        }
     }
 
     unsafe fn capture_window_placement(&mut self) {
