@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -72,10 +73,6 @@ struct FindText {
     found: Range,
 }
 
-pub fn normalize(source: &str) -> String {
-    source.replace("\r\n", "\n").replace('\r', "\n")
-}
-
 pub unsafe fn text(hwnd: HWND) -> String {
     // WM_GETTEXTLENGTH may overestimate Rich Edit's internal CR-only text;
     // over-allocation is safe. GETTEXTEX preserves the native find coordinates.
@@ -143,20 +140,6 @@ pub unsafe fn select(hwnd: HWND, range: Range) {
     }
 }
 
-pub fn encoded(source: &str, crlf: bool, bom: bool) -> Vec<u8> {
-    let source = if crlf {
-        source.replace('\n', "\r\n")
-    } else {
-        source.to_owned()
-    };
-    let mut bytes = Vec::with_capacity(source.len() + 3);
-    if bom {
-        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-    }
-    bytes.extend_from_slice(source.as_bytes());
-    bytes
-}
-
 pub fn disk_matches(path: &Path, baseline: &[u8]) -> bool {
     fs::read(path).is_ok_and(|bytes| bytes == baseline)
 }
@@ -164,21 +147,22 @@ pub fn disk_matches(path: &Path, baseline: &[u8]) -> bool {
 /// A unique sibling is written and flushed before the atomic Windows replace.
 /// `expected` also detects another writer while the temporary file is prepared.
 pub fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
-    let name = path.file_name().ok_or("无效的文件名")?.to_string_lossy();
+    path.file_name().ok_or("无效的文件名")?;
     let temporary = path.with_file_name(format!(
-        ".{name}.MarkDown-{}-{}.tmp",
+        ".MarkDown-{}-{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos()
     ));
+    // Only clean up a temporary file we actually created.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|e| e.to_string())?;
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
@@ -190,18 +174,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Resul
         } else if path.exists() {
             return Err("目标文件已出现，请重新确认另存为".into());
         }
-        let target: Vec<u16> = path
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let temp: Vec<u16> = temporary
-            .as_os_str()
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let temp: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
             if expected.is_some() {
                 ReplaceFileW(
@@ -263,7 +237,7 @@ mod tests {
                 .chain(Some(0))
                 .collect();
             SetWindowTextW(window, PCWSTR(display.as_ptr())).unwrap();
-            assert_eq!(normalize(&text(window)), source);
+            assert_eq!(crate::file_text::normalize(&text(window)), source);
             SendMessageW(window, 0x00B1, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
             SendMessageW(window, STOP_GROUP_TYPING, None, None);
             SendMessageW(
@@ -272,17 +246,14 @@ mod tests {
                 Some(WPARAM(1)),
                 Some(LPARAM(w!(" ONE").as_ptr() as isize)),
             );
-            assert_eq!(normalize(&text(window)), format!("{source} ONE"));
+            assert_eq!(
+                crate::file_text::normalize(&text(window)),
+                format!("{source} ONE")
+            );
             SendMessageW(window, 0x00C7, None, None);
-            assert_eq!(normalize(&text(window)), source);
+            assert_eq!(crate::file_text::normalize(&text(window)), source);
             DestroyWindow(window).unwrap();
         }
-    }
-    #[test]
-    fn line_endings_and_bom_round_trip() {
-        assert_eq!(normalize("甲\r\n乙\r丙"), "甲\n乙\n丙");
-        assert_eq!(encoded("甲\n乙", true, true), "\u{feff}甲\r\n乙".as_bytes());
-        assert_eq!(encoded("甲\n乙", false, false), "甲\n乙".as_bytes());
     }
     #[test]
     fn atomic_save_detects_conflicts_and_creates_new_files() {

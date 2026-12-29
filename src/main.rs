@@ -10,6 +10,7 @@ mod app;
 mod clipboard;
 #[cfg(windows)]
 mod editor;
+mod file_text;
 mod markdown;
 mod math;
 #[cfg(windows)]

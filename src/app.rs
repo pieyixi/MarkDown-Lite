@@ -82,8 +82,8 @@ use windows::core::{BOOL, Error, PCWSTR, PWSTR, Result, w};
 use windows_numerics::Vector2;
 
 use crate::clipboard;
-use crate::editor;
 use crate::markdown::{self, Block, BlockKind, CellAlignment, InlineStyleKind};
+use crate::{editor, file_text};
 mod air;
 mod chrome;
 mod rail;
@@ -417,8 +417,6 @@ struct Document {
     editor: HWND,
     editor_ime: HIMC,
     save_status: SaveStatus,
-    uses_crlf: bool,
-    has_utf8_bom: bool,
     plain_text: String,
     plain_offsets: Vec<u32>,
 }
@@ -456,8 +454,6 @@ impl Document {
             editor: HWND::default(),
             editor_ime: HIMC::default(),
             save_status: SaveStatus::Clean,
-            uses_crlf: true,
-            has_utf8_bom: false,
             plain_text: String::new(),
             plain_offsets: Vec::new(),
         }
@@ -478,7 +474,6 @@ impl Document {
         let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
         let source_bytes = if has_utf8_bom { &bytes[3..] } else { &bytes };
         let source = String::from_utf8_lossy(source_bytes);
-        let uses_crlf = source.contains("\r\n");
         let blocks = markdown::parse(&source);
         let toc = toc_from_blocks(&blocks);
         let content_height = estimate_document_height(&blocks);
@@ -511,8 +506,6 @@ impl Document {
             editor: HWND::default(),
             editor_ime: HIMC::default(),
             save_status: SaveStatus::Clean,
-            uses_crlf,
-            has_utf8_bom,
             plain_text,
             plain_offsets,
         })
@@ -1412,16 +1405,7 @@ impl AppState {
             .get_mut(self.active)
             .ok_or_else(|| "没有可编辑的文档".to_string())?;
         let bytes = fs::read(&document.path).map_err(|error| error.to_string())?;
-        let source_bytes = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            &bytes[3..]
-        } else {
-            &bytes
-        };
-        let source = std::str::from_utf8(source_bytes)
-            .map_err(|_| "当前文件不是 UTF-8，已拒绝编辑以避免破坏原文件".to_string())?;
-        document.uses_crlf = source.contains("\r\n");
-        document.has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let source = editor::normalize(source);
+        let source = file_text::decode(&bytes)?;
         if document.loading {
             document.nav.pending = document.anchor();
             document.loading = false;
@@ -2174,7 +2158,13 @@ impl AppState {
         self.loading_edit_text = true;
         let result = unsafe { SetWindowTextW(self.edit_control, PCWSTR(encoded.as_ptr())) };
         self.loading_edit_text = false;
-        result.map_err(|error| error.to_string())?;
+        if result.is_err()
+            || file_text::normalize(&unsafe { editor::text(self.edit_control) }) != source
+        {
+            unsafe { release_document_editor(&mut self.documents[self.active]) };
+            self.edit_control = HWND::default();
+            return Err("编辑器无法完整载入文件，已保留原文".into());
+        }
         unsafe {
             SendMessageW(
                 self.edit_control,
@@ -2216,7 +2206,7 @@ impl AppState {
         if !self.editing || self.edit_control.is_invalid() {
             return;
         }
-        let source = editor::normalize(&unsafe { editor::text(self.edit_control) });
+        let source = file_text::normalize(&unsafe { editor::text(self.edit_control) });
         if let Some(document) = self.documents.get_mut(self.active) {
             document.update_edit_status(&source);
             document.draft = Some(source);
@@ -2283,14 +2273,18 @@ impl AppState {
         if !save_as && document.save_status != SaveStatus::Dirty {
             return Ok(true);
         }
-        let source = if let Some(source) = &document.draft {
-            source.clone()
+        let from_disk = document.draft.is_none();
+        let (source, bytes) = if let Some(source) = &document.draft {
+            let bytes = file_text::encode(
+                source,
+                document.saved_source.as_deref(),
+                document.disk_baseline.as_deref(),
+            );
+            (source.clone(), bytes)
         } else {
             let bytes = fs::read(&document.path).map_err(|e| e.to_string())?;
-            let data = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            editor::normalize(std::str::from_utf8(data).map_err(|_| "非 UTF-8 文件不能另存为")?)
+            (file_text::decode(&bytes)?, bytes)
         };
-        let bytes = editor::encoded(&source, document.uses_crlf, document.has_utf8_bom);
         let mut target = document.path.clone();
         let mut expected = document.disk_baseline.clone();
         if !save_as
@@ -2308,7 +2302,7 @@ impl AppState {
                     MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
                 )
             };
-            if choice == IDCANCEL {
+            if choice != IDYES && choice != IDNO {
                 return Ok(false);
             }
             save_as = choice == IDNO;
@@ -2331,6 +2325,17 @@ impl AppState {
         }
         editor::write_atomic(&target, &bytes, expected.as_deref())?;
         if let Some(document) = self.documents.get_mut(index) {
+            if from_disk {
+                // A background load still refers to the old path after Save As.
+                document.nav.pending = document.anchor();
+                document.loading = false;
+                document.blocks = markdown::parse(&source);
+                document.positions = Default::default();
+                document.toc = toc_from_blocks(&document.blocks);
+                (document.plain_text, document.plain_offsets) =
+                    build_plain_document(&document.blocks);
+                document.content_height = estimate_document_height(&document.blocks) * self.zoom;
+            }
             document.path = target;
             document.title = document
                 .path
@@ -2347,6 +2352,10 @@ impl AppState {
                 .and_then(|metadata| metadata.modified())
                 .ok();
             document.external_changed = false;
+        }
+        if from_disk && index == self.active {
+            self.clear_text_selection();
+            self.update_search();
         }
         if !self.documents[index].editor.is_invalid() {
             unsafe {
