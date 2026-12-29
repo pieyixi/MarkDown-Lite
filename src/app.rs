@@ -193,6 +193,25 @@ mod interaction_tests {
     }
 
     #[test]
+    fn editable_reload_uses_one_valid_snapshot_for_both_views() {
+        let path = std::env::temp_dir().join(format!("markdown-reload-{}.md", std::process::id()));
+        let raw = "\u{feff}# 标题\r\n\r\n新内容".as_bytes();
+        fs::write(&path, raw).unwrap();
+        let doc = Document::read(&path, true).unwrap();
+        assert_eq!(doc.draft.as_deref(), Some("# 标题\n\n新内容"));
+        assert_eq!(doc.saved_source, doc.draft);
+        assert_eq!(doc.disk_baseline.as_deref(), Some(raw));
+        assert!(doc.plain_text.contains("新内容"));
+        for invalid in [b"a\0b".as_slice(), b"\xff"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Document::read(&path, true).is_err());
+            assert!(Document::open(&path).is_ok());
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(Document::read(&path, true).is_err());
+    }
+
+    #[test]
     fn saving_a_draft_does_not_mark_its_preview_current() {
         let mut doc = Document::untitled(1);
         assert!(doc.update_draft("# 一".into()));
@@ -503,19 +522,29 @@ impl Document {
         }
     }
     fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::read(path.as_ref(), false)
+    }
+
+    fn read(path: &Path, editable: bool) -> std::io::Result<Self> {
         let path = std::path::absolute(path)?;
-        let metadata = fs::metadata(&path)?;
-        let loading = metadata.len() > PROGRESSIVE_FILE_THRESHOLD;
-        let bytes = if loading {
-            let mut bytes = Vec::with_capacity(INITIAL_READ_BYTES as usize);
-            fs::File::open(&path)?
-                .take(INITIAL_READ_BYTES)
-                .read_to_end(&mut bytes)?;
-            bytes
+        let file = fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        let loading = !editable && metadata.len() > PROGRESSIVE_FILE_THRESHOLD;
+        let mut bytes = Vec::with_capacity(metadata.len().min(INITIAL_READ_BYTES) as usize);
+        file.take(if loading {
+            INITIAL_READ_BYTES
         } else {
-            fs::read(&path)?
-        };
-        let source = file_text::preview(&bytes, loading);
+            u64::MAX
+        })
+        .read_to_end(&mut bytes)?;
+        let draft = editable
+            .then(|| file_text::decode(&bytes))
+            .transpose()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let source = draft
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| file_text::preview(&bytes, loading));
         let blocks = markdown::parse(&source);
         let toc = toc_from_blocks(&blocks);
         let content_height = estimate_document_height(&blocks);
@@ -542,9 +571,9 @@ impl Document {
             code_scroll: HashMap::new(),
             content_height,
             preview_stale: false,
-            draft: None,
-            saved_source: None,
-            disk_baseline: None,
+            saved_source: draft.clone(),
+            draft,
+            disk_baseline: editable.then_some(bytes),
             ever_saved: false,
             editor: HWND::default(),
             editor_ime: HIMC::default(),
@@ -1423,17 +1452,21 @@ impl AppState {
                 self.editing = false;
                 unsafe { self.show_toast(&error) };
             } else {
-                self.reset_source();
-                let mut rect = RECT::default();
-                let _ = unsafe { GetClientRect(self.hwnd, &mut rect) };
-                unsafe { self.resize_edit_control(rect.right, rect.bottom) };
-                if !self.settings_open {
-                    self.align_editor();
-                    let _ = unsafe { ShowWindow(self.edit_control, SW_SHOW) };
-                    let _ = unsafe { SetFocus(Some(self.edit_control)) };
-                }
+                self.show_active_editor();
             }
             self.update_search();
+        }
+    }
+
+    fn show_active_editor(&mut self) {
+        self.reset_source();
+        let mut rect = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut rect) };
+        unsafe { self.resize_edit_control(rect.right, rect.bottom) };
+        if !self.settings_open {
+            self.align_editor();
+            let _ = unsafe { ShowWindow(self.edit_control, SW_SHOW) };
+            let _ = unsafe { SetFocus(Some(self.edit_control)) };
         }
     }
 
@@ -1579,7 +1612,11 @@ impl AppState {
             let _ = unsafe { ImmAssociateContext(control, ime) };
             self.documents[self.active].editor_ime = ime;
         }
-        unsafe { self.rebuild_edit_font() };
+        // Reuse the shared font. A previous editor can still be live while
+        // a new control is staged for a transactional reload.
+        if self.edit_font.is_invalid() {
+            unsafe { self.rebuild_edit_font() };
+        }
         unsafe {
             SendMessageW(
                 control,
@@ -2799,27 +2836,65 @@ impl AppState {
         changed
     }
 
-    fn reload_active_document(&mut self) {
+    fn reload_active_document(&mut self) -> std::result::Result<(), String> {
+        // EN_CHANGE is deferred. Include the last keystroke in the decision.
+        unsafe { self.refresh_editor_state()? };
         let Some(current) = self.documents.get(self.active) else {
-            return;
+            return Ok(());
         };
         let path = current.path.clone();
-        let scroll = current.scroll;
-        if let Ok(mut replacement) = Document::open(path) {
-            replacement.scroll = scroll;
-            self.image_cache.borrow_mut().clear();
-            let background_path = replacement.loading.then(|| replacement.path.clone());
-            unsafe { release_document_editor(&mut self.documents[self.active]) };
-            self.documents[self.active] = replacement;
-            self.edit_control = HWND::default();
-            if self.editing {
-                self.activate_document(self.active);
+        let dirty = current.save_status == SaveStatus::Dirty;
+        if dirty {
+            if unsafe {
+                MessageBoxW(
+                    Some(self.hwnd),
+                    w!("当前文档有未保存的修改。重新加载将丢弃这些修改，是否继续？"),
+                    APP_TITLE,
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            } != IDYES
+            {
+                return Ok(());
             }
-            if let Some(path) = background_path {
-                self.queue_background_load(path);
+            if self
+                .documents
+                .get(self.active)
+                .is_none_or(|d| d.path != path)
+            {
+                return Ok(());
             }
-            self.update_search();
         }
+        let mut replacement = Document::read(&path, self.editing || dirty)
+            .map_err(|error| format!("重载失败，已保留当前内容。{error}"))?;
+        replacement.scroll = self.documents[self.active].scroll;
+        let background_path = replacement.loading.then_some(path);
+        let mut old = std::mem::replace(&mut self.documents[self.active], replacement);
+        if self.editing
+            && let Err(error) = unsafe { self.load_active_into_editor() }
+        {
+            unsafe { release_document_editor(&mut self.documents[self.active]) };
+            self.edit_control = old.editor;
+            self.documents[self.active] = old;
+            return Err(error);
+        }
+        // Keep the old native undo stack alive until the new read-back passed.
+        self.documents[self.active].nav.pending = old.anchor();
+        unsafe { release_document_editor(&mut old) };
+        self.search.source.clear();
+        self.image_cache.borrow_mut().clear();
+        self.clear_text_selection();
+        self.toc_scroll = 0;
+        self.desk.pending_match = None;
+        if self.editing {
+            self.show_active_editor();
+        } else {
+            self.edit_control = HWND::default();
+        }
+        if let Some(path) = background_path {
+            self.queue_background_load(path);
+        }
+        self.update_search();
+        Ok(())
     }
 
     fn ignore_active_change(&mut self) {
@@ -3383,21 +3458,8 @@ impl AppState {
                 }
             }
             ControlId::BannerReload => {
-                let dirty = self
-                    .documents
-                    .get(self.active)
-                    .is_some_and(|document| document.save_status == SaveStatus::Dirty);
-                if !dirty
-                    || unsafe {
-                        MessageBoxW(
-                            Some(self.hwnd),
-                            w!("当前文档有未保存的修改。重新加载将丢弃这些修改，是否继续？"),
-                            APP_TITLE,
-                            MB_YESNO | MB_ICONWARNING,
-                        )
-                    } == IDYES
-                {
-                    self.reload_active_document();
+                if let Err(error) = self.reload_active_document() {
+                    unsafe { self.show_toast(&error) };
                 }
             }
             ControlId::BannerIgnore => self.ignore_active_change(),
