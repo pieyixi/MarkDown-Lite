@@ -6,7 +6,7 @@ A small Markdown reader for Windows x64 with a basic editor and a Simplified Chi
 
 To build on Windows, install Rust with rustup and MinGW-w64, then run `cargo build --release --locked`.
 
-On a Linux host with stable Rust, run the portable parser and settings tests with
+On a Linux host with stable Rust, run the portable core tests with
 `cargo +stable test --locked --target x86_64-unknown-linux-gnu`.
 For a Windows x64 cross-build, install MinGW-w64 and the Rust
 `x86_64-pc-windows-gnu` target, then run
@@ -23,3 +23,10 @@ Ctrl+Z undoes one shortcut operation.
 
 Ctrl+F starts with a short, single-line selection in reading or editing mode.
 Ctrl+H opens replacement in the Markdown source. Replace All is one undo step.
+
+After a release build on an interactive Windows desktop, run
+\`cargo test --locked release_window_round_trip -- --ignored\` to launch an
+isolated executable copy, verify first paint, switch to the editor, save a
+UTF-8 BOM/CRLF document and return to reading. Set \`MARKDOWN_SMOKE_EXE\`
+to override the default release path. File association updates are disabled
+for this test.

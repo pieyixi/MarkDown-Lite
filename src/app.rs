@@ -95,6 +95,8 @@ use crate::settings::Settings;
 use air::{Outline, TOC_FOOT, TOC_ROW};
 mod navigation;
 mod reading;
+#[cfg(test)]
+mod smoke;
 use crate::settings::Typography;
 
 const CLASS_NAME: PCWSTR = w!("MarkDown.Native.Window");
