@@ -12,12 +12,20 @@ pub enum MathNode {
 }
 
 pub fn parse(source: &str) -> MathNode {
-    Parser::new(source).sequence(false)
+    let mut parser = Parser::new(source);
+    let parsed = parser.sequence(false);
+    if parser.too_deep {
+        MathNode::Text(source.to_owned())
+    } else {
+        parsed
+    }
 }
 
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: u8,
+    too_deep: bool,
 }
 
 impl Parser {
@@ -25,6 +33,8 @@ impl Parser {
         Self {
             chars: source.chars().collect(),
             pos: 0,
+            depth: 0,
+            too_deep: false,
         }
     }
 
@@ -42,11 +52,11 @@ impl Parser {
                 match self.chars.get(self.pos).copied() {
                     Some('_') => {
                         self.pos += 1;
-                        sub = Some(Box::new(self.script_argument()));
+                        sub = Some(Box::new(self.atom()));
                     }
                     Some('^') => {
                         self.pos += 1;
-                        sup = Some(Box::new(self.script_argument()));
+                        sup = Some(Box::new(self.atom()));
                     }
                     _ => break,
                 }
@@ -63,26 +73,26 @@ impl Parser {
         MathNode::Row(nodes)
     }
 
-    fn script_argument(&mut self) -> MathNode {
-        if self.chars.get(self.pos) == Some(&'{') {
-            self.pos += 1;
-            self.sequence(true)
-        } else {
-            self.atom()
-        }
-    }
-
     fn required_group(&mut self) -> MathNode {
         self.skip_spaces();
-        if self.chars.get(self.pos) == Some(&'{') {
-            self.pos += 1;
-            self.sequence(true)
-        } else {
-            self.atom()
-        }
+        self.atom()
     }
 
+    // Braces, scripts and bare commands can all recurse. Stop at the
+    // common entry point and preserve the complete formula as plain text.
     fn atom(&mut self) -> MathNode {
+        if self.depth >= 48 {
+            self.too_deep = true;
+            self.pos = self.chars.len();
+            return MathNode::Text(String::new());
+        }
+        self.depth += 1;
+        let result = self.read_atom();
+        self.depth -= 1;
+        result
+    }
+
+    fn read_atom(&mut self) -> MathNode {
         let Some(ch) = self.chars.get(self.pos).copied() else {
             return MathNode::Text(String::new());
         };
@@ -269,5 +279,14 @@ mod tests {
         let text = inline_text(r"h_{m,c} + \lambda x^2");
         assert!(text.contains('λ'));
         assert!(!text.contains('\\'));
+    }
+
+    #[test]
+    fn deep_groups_scripts_and_command_chains_fall_back_to_original_text() {
+        for prefix in ["{", "x^{", r"\hat", r"\frac", r"\left"] {
+            let source = format!("{}!", prefix.repeat(10_000));
+            assert_eq!(inline_text(&source), source);
+        }
+        assert_eq!(inline_text(r"\frac{1}{x^2}"), "(1)⁄(x²)");
     }
 }

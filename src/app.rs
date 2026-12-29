@@ -513,9 +513,7 @@ impl Document {
         } else {
             fs::read(&path)?
         };
-        let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let source_bytes = if has_utf8_bom { &bytes[3..] } else { &bytes };
-        let source = String::from_utf8_lossy(source_bytes);
+        let source = file_text::preview(&bytes, loading);
         let blocks = markdown::parse(&source);
         let toc = toc_from_blocks(&blocks);
         let content_height = estimate_document_height(&blocks);
@@ -2471,9 +2469,7 @@ impl AppState {
         let sender = self.load_tx.clone();
         thread::spawn(move || {
             let blocks = fs::read(&path).ok().map(|bytes| {
-                let source = String::from_utf8_lossy(
-                    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes),
-                );
+                let source = file_text::preview(&bytes, false);
                 markdown::parse(&source)
             });
             let modified = fs::metadata(&path)

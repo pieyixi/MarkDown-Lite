@@ -1,6 +1,24 @@
 //! The reader can preview lossy input. Editing must be reversible.
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
+/// A progressive read can end in the middle of an otherwise valid scalar.
+/// Only trim an incomplete tail; retain replacement markers for invalid input.
+pub fn preview(bytes: &[u8], partial: bool) -> std::borrow::Cow<'_, str> {
+    let bytes = bytes.strip_prefix(BOM).unwrap_or(bytes);
+    let source = match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(error) if partial && error.error_len().is_none() => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()])
+        }
+        Err(_) => String::from_utf8_lossy(bytes),
+    };
+    if source.contains('\r') && !source.contains('\n') {
+        std::borrow::Cow::Owned(source.replace('\r', "\n"))
+    } else {
+        source
+    }
+}
+
 pub fn normalize(source: &str) -> String {
     if !source.contains('\r') {
         return source.to_owned();
@@ -86,5 +104,26 @@ mod tests {
         }
         assert_eq!(encode("甲\n乙", None, None), "甲\r\n乙".as_bytes());
         assert_eq!(encode("", Some("x"), Some(b"\xef\xbb\xbfx")), BOM);
+    }
+
+    #[test]
+    fn progressive_prefix_does_not_invent_a_trailing_replacement_character() {
+        for next in ["甲", "😀", "é"] {
+            let text = format!("\u{feff}正文{next}");
+            for n in 1..next.len() {
+                let bytes = &text.as_bytes()[..text.len() - n];
+                assert_eq!(preview(bytes, true), "正文");
+                assert_eq!(preview(bytes, false), "正文�");
+            }
+        }
+        assert_eq!(preview(b"a\xffb", true), "a�b");
+    }
+
+    #[test]
+    fn old_mac_line_endings_keep_preview_source_positions() {
+        let bytes = "# 标题\r\r## 末尾".as_bytes();
+        let source = preview(bytes, false);
+        assert_eq!(source, decode(bytes).unwrap());
+        assert_eq!(crate::markdown::parse(&source)[1].source_line, 2);
     }
 }
