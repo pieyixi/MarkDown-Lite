@@ -847,6 +847,7 @@ struct CodeBox {
 
 #[derive(Clone)]
 struct TextHitRegion {
+    link_origin: Option<(usize, u32)>,
     rect: D2D_RECT_F,
     layout: IDWriteTextLayout,
     origin_x: f32,
@@ -2575,9 +2576,16 @@ impl AppState {
                     document.install_preview(blocks, self.zoom);
                     document.modified = message.modified;
                     document.external_changed = false;
+                    if let Some(fragment) = document.nav.fragment.take()
+                        && !document.seek_fragment(fragment)
+                        && self.documents[self.active].load_id == message.id
+                    {
+                        unsafe { self.show_toast("未找到链接指向的标题") };
+                    }
                     changed = true;
                 } else {
                     document.loading = false;
+                    document.nav.fragment = None;
                     document.pending_end = false;
                     unsafe {
                         self.show_toast("全文加载失败，请重新打开");
@@ -4515,6 +4523,8 @@ impl AppState {
                             );
                         }
                         text_regions.push(TextHitRegion {
+                            link_origin: (!block.links.is_empty())
+                                .then_some((block_index, cell.offset)),
                             rect: D2D_RECT_F {
                                 left: x,
                                 top: cy,
@@ -4604,6 +4614,7 @@ impl AppState {
                     );
                 }
                 text_regions.push(TextHitRegion {
+                    link_origin: None,
                     rect: D2D_RECT_F {
                         left: x,
                         top: y,
@@ -4767,6 +4778,7 @@ impl AppState {
                         }
                     };
                     text_regions.push(TextHitRegion {
+                        link_origin: None,
                         rect: D2D_RECT_F {
                             left: left + inset,
                             top: y + 34.0,
@@ -4968,6 +4980,7 @@ impl AppState {
                         )
                     };
                     text_regions.push(TextHitRegion {
+                        link_origin: (!block.links.is_empty()).then_some((block_index, 0)),
                         rect: D2D_RECT_F {
                             left: left + inset,
                             top: y,
@@ -6439,6 +6452,7 @@ unsafe extern "system" fn window_proc(
                     && state.remote_prompt.is_none()
                     && let Some(position) = state.text_position_at(x, y, false)
                 {
+                    state.desk.pressed_link = state.link_at(x, y).map(|url| (x, y, url.to_owned()));
                     state.selection_anchor = Some(position);
                     state.selection_focus = Some(position);
                     state.selecting_text = true;
@@ -6478,9 +6492,19 @@ unsafe extern "system" fn window_proc(
                 if was_selecting && let Some(position) = state.text_position_at(x, y, true) {
                     state.selection_focus = Some(position);
                 }
+                let link = state.desk.pressed_link.take().filter(|(sx, sy, url)| {
+                    was_selecting
+                        && state.selection_range().is_none()
+                        && (sx - x).abs() < 4.
+                        && (sy - y).abs() < 4.
+                        && state.link_at(x, y) == Some(url.as_str())
+                });
                 state.selecting_text = false;
                 if pressed.is_some() || pressed_control.is_some() || was_dragging || was_selecting {
                     let _ = unsafe { ReleaseCapture() };
+                }
+                if let Some((_, _, url)) = link {
+                    state.follow_link(&url);
                 }
                 if let Some(button) = pressed
                     && caption_button_at(x, y, width) == Some(button)
@@ -6501,6 +6525,7 @@ unsafe extern "system" fn window_proc(
                 state.desk.slider = None;
                 state.desk.fonts.stop_drag();
                 state.desk.drag = None;
+                state.desk.pressed_link = None;
                 state.caption_pressed = None;
                 state.interaction.pressed = None;
                 state.scrollbar_drag_offset = None;
@@ -6602,7 +6627,7 @@ unsafe extern "system" fn window_proc(
                 if let Ok(cursor) = unsafe {
                     LoadCursorW(
                         None,
-                        if next_control.is_some() {
+                        if next_control.is_some() || state.link_at(x, y).is_some() {
                             IDC_HAND
                         } else {
                             IDC_ARROW

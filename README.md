@@ -12,3 +12,7 @@ For a Windows x64 cross-build, install MinGW-w64 and the Rust
 `x86_64-pc-windows-gnu` target, then run
 `WINDRES=x86_64-w64-mingw32-windres cargo +stable build --release --locked`.
 Run the complete suite with `cargo test --locked` on Windows.
+
+In reading mode, click a heading link such as \`#getting-started\` or a relative link
+such as \`guide.md#安装\`. Drag across a link to select text. Use Alt+Left to go
+back within a document. Web links offer to copy the address for offline use.

@@ -4,6 +4,7 @@ use crate::settings::Anchor;
 #[derive(Default, Clone)]
 pub(super) struct Navigation {
     pub pending: Option<Anchor>,
+    pub fragment: Option<String>,
     back: Vec<Anchor>,
     forward: Vec<Anchor>,
     editor_at: Option<Anchor>,
@@ -65,6 +66,7 @@ impl Document {
         }
     }
     pub(super) fn before_jump(&mut self) {
+        self.nav.fragment = None;
         if let Some(point) = self.anchor() {
             push(&mut self.nav.back, point);
             self.nav.forward.clear();
@@ -209,6 +211,118 @@ impl AppState {
             };
             d.nav.pending = Some(point);
             d.nav.editor_at = Some(point);
+        }
+    }
+}
+
+impl Document {
+    pub(super) fn seek_fragment(&mut self, fragment: String) -> bool {
+        if self.loading {
+            self.nav.fragment = Some(fragment);
+            return true;
+        }
+        let Some(block) = crate::links::heading(&self.blocks, &fragment) else {
+            return false;
+        };
+        self.before_jump();
+        self.pending_end = false;
+        self.nav.pending = Some(Anchor {
+            block,
+            fraction: 0.,
+            at_end: false,
+        });
+        true
+    }
+}
+
+impl AppState {
+    pub(super) fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        if self.editing
+            || self.settings_open
+            || self.remote_prompt.is_some()
+            || self.preview_image.is_some()
+            || y < self.top()
+        {
+            return None;
+        }
+        let doc = self.documents.get(self.active)?;
+        let region = self
+            .text_regions
+            .iter()
+            .find(|r| r.link_origin.is_some() && point_in_rect(x, y, r.rect))?;
+        let (index, offset) = region.link_origin?;
+        let mut trailing = BOOL::default();
+        let mut inside = BOOL::default();
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            region
+                .layout
+                .HitTestPoint(
+                    x - region.origin_x,
+                    y - region.origin_y,
+                    &mut trailing,
+                    &mut inside,
+                    &mut hit,
+                )
+                .ok()?;
+        }
+        if !inside.as_bool() || hit.textPosition >= region.length_utf16 {
+            return None;
+        }
+        let pos = offset + hit.textPosition;
+        doc.blocks
+            .get(index)?
+            .links
+            .iter()
+            .find(|link| pos >= link.start_utf16 && pos - link.start_utf16 < link.length_utf16)
+            .map(|link| link.target.as_str())
+    }
+
+    pub(super) fn follow_link(&mut self, target: &str) {
+        use crate::links::{self, Destination};
+        let Some(doc) = self.documents.get(self.active) else {
+            return;
+        };
+        match links::resolve(&doc.path, target) {
+            Some(Destination::Document { path, fragment }) => {
+                if let Some(path) = path {
+                    self.open_document(path.clone());
+                    if !self
+                        .documents
+                        .get(self.active)
+                        .is_some_and(|d| same_file(&d.path, &path))
+                    {
+                        return;
+                    }
+                }
+                self.clear_text_selection();
+                if let Some(fragment) = fragment
+                    && !self.documents[self.active].seek_fragment(fragment)
+                {
+                    unsafe { self.show_toast("未找到链接指向的标题") };
+                }
+            }
+            Some(Destination::Web) => {
+                let prompt = wide(&format!("复制网页链接到剪贴板？\n\n{target}"));
+                unsafe {
+                    if MessageBoxW(
+                        Some(self.hwnd),
+                        PCWSTR(prompt.as_ptr()),
+                        APP_TITLE,
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == IDYES
+                    {
+                        self.show_toast(if clipboard::set_text(self.hwnd, target).is_ok() {
+                            "已复制链接"
+                        } else {
+                            "复制链接失败"
+                        });
+                    }
+                }
+            }
+            None => unsafe {
+                self.show_toast("无法打开此链接，仅支持文内标题和相对 Markdown 路径")
+            },
         }
     }
 }

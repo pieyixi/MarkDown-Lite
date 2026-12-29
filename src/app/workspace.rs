@@ -21,6 +21,7 @@ pub(super) struct Desk {
     pub replacement: HWND,
     pub replace_ime: HIMC,
     pub pending_match: Option<usize>,
+    pub pressed_link: Option<(f32, f32, String)>,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
